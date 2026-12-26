@@ -26,6 +26,15 @@ jobs:
       - run: touch local.properties
       - name: Build
         run: ./gradlew :androidApp:assembleFullDebug -Pnuvio.android.distribution=full -Pnuvio.ios.distribution=appstore --stacktrace
+      - name: Test
+        run: ./gradlew :composeApp:testAndroidHostTest --tests '*cast*' -Pnuvio.android.distribution=full -Pnuvio.ios.distribution=appstore
+      - name: Check the package
+        run: |
+          APK=androidApp/build/outputs/apk/full/debug/androidApp-full-debug.apk
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | tail -1)
+          "$AAPT" dump badging "$APK" | grep -E "^package|^application-label:|native-code|WAKE_LOCK"
+          "$AAPT" dump xmltree "$APK" --file AndroidManifest.xml | grep -E "OPTIONS_PROVIDER|NuvioCastOptionsProvider|MediaNotificationService"
+          sha256sum "$APK"
       - name: Collect
         run: cp androidApp/build/outputs/apk/full/debug/androidApp-full-debug.apk nuvio-cast.apk
       - uses: actions/upload-artifact@v7
@@ -34,3 +43,33 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 30
+
+  launch:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@v7
+        with:
+          name: nuvio-cast.apk
+          skip-decompress: true
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disk-size: 6000M
+          script: bash scripts/cast-smoke-test.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          path: launch.png
+          archive: false
