@@ -129,7 +129,7 @@ android {
 
     splits {
         abi {
-            isEnable = buildsReleaseApks
+            isEnable = buildsReleaseApks || providers.gradleProperty("nuvio.cast.splits").isPresent
             reset()
             include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
             isUniversalApk = false
@@ -171,7 +171,8 @@ android {
 
 androidComponents {
     onVariants(selector().withBuildType("debug")) { variant ->
-        variant.applicationId.set("com.nuviodebug.com")
+        // Its own ID, so it never clashes with Nuvio or with other Nuvio test builds.
+        variant.applicationId.set("com.nuviocast.app")
     }
     onVariants(selector().withBuildType("benchmark")) { variant ->
         variant.applicationId.set("com.nuviodebug.com")
