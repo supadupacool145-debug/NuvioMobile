@@ -54,12 +54,12 @@ class CastPlayerSurfaceTest {
 
     @Test
     fun castButtonOpensTheDevicePicker() {
-        val controller = Robolectric.buildActivity(AppCompatActivity::class.java)
+        val controller = Robolectric.buildActivity(AppCompatActivity::class.java).create()
         val activity = controller.get()
         activity.setTheme(androidx.appcompat.R.style.Theme_AppCompat_DayNight_NoActionBar)
-        controller.setup()
         val button = MediaRouteButton(ContextThemeWrapper(activity, androidx.appcompat.R.style.Theme_AppCompat_NoActionBar))
         activity.setContentView(button)
+        controller.start().postCreate(null).resume().visible()
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(button.showDialog())
         shadowOf(Looper.getMainLooper()).idle()
