@@ -203,6 +203,12 @@
             </intent-filter>
         </activity>
 
+        <!-- Keeps the app running while it controls or feeds the TV with the phone locked. -->
+        <service
+            android:name="com.google.android.gms.cast.framework.media.MediaNotificationService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
         <service
             android:name="com.nuvio.app.features.player.PlayerNowPlayingService"
             android:exported="false"

@@ -47,7 +47,7 @@ jobs:
           APK=androidApp/build/outputs/apk/full/debug/androidApp-full-debug.apk
           AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | tail -1)
           "$AAPT" dump badging "$APK" | grep -E "^package|^application-label:|native-code|WAKE_LOCK"
-          "$AAPT" dump xmltree "$APK" --file AndroidManifest.xml | grep -E "OPTIONS_PROVIDER|NuvioCastOptionsProvider|MediaNotificationService"
+          "$AAPT" dump xmltree "$APK" --file AndroidManifest.xml | grep -E "gms.cast|gms.nearby|NuvioCastOptionsProvider"
           sha256sum "$APK"
       - name: Collect
         run: cp androidApp/build/outputs/apk/full/debug/androidApp-full-debug.apk nuvio-cast.apk
@@ -72,11 +72,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           sparse-checkout: scripts
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: nuvio-cast.apk
           skip-decompress: true
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: test-apk
           path: test
