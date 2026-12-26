@@ -41,7 +41,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - run: touch local.properties
       - name: Build
-        run: ./gradlew :androidApp:assembleFullDebug -Pnuvio.android.distribution=full -Pnuvio.ios.distribution=appstore --stacktrace
+        run: ./gradlew :androidApp:assembleFullDebug :androidApp:assembleFullDebugAndroidTest -Pnuvio.android.distribution=full -Pnuvio.ios.distribution=appstore --stacktrace
       - name: Check the package
         run: |
           APK=androidApp/build/outputs/apk/full/debug/androidApp-full-debug.apk
@@ -58,6 +58,12 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-apk
+          path: androidApp/build/outputs/apk/androidTest/full/debug/*.apk
+          retention-days: 1
+
   launch:
     needs: build
     runs-on: ubuntu-latest
@@ -70,6 +76,10 @@ jobs:
         with:
           name: nuvio-cast.apk
           skip-decompress: true
+      - uses: actions/download-artifact@v7
+        with:
+          name: test-apk
+          path: test
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
