@@ -66,6 +66,9 @@ android {
         }
     }
 
+    // One key for every test build, so a new build installs over the last one and keeps its data.
+    signingConfigs.getByName("debug").storeFile = file("debug.keystore")
+
     defaultConfig {
         applicationId = "com.nuvio.app"
         minSdk = libs.versions.android.minSdk.get().toInt()

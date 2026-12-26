@@ -43,6 +43,7 @@ import com.nuvio.app.features.player.PlayerPictureInPictureManager
 import com.nuvio.app.features.player.PipRemoteActionReceiver
 import com.nuvio.app.features.p2p.P2pSettingsStorage
 import com.nuvio.app.features.p2p.P2pStreamingEngine
+import com.nuvio.app.features.player.cast.CastSessionManager
 import com.nuvio.app.features.plugins.PluginStorage
 import com.nuvio.app.features.profiles.AvatarStorage
 import com.nuvio.app.features.profiles.ProfilePinCacheStorage
@@ -119,6 +120,7 @@ open class MainActivity : AppCompatActivity() {
         P2pStreamingEngine.initialize(applicationContext)
         UsenetPlatform.initialize(applicationContext)
         ExternalPlayerPlatform.initialize(applicationContext)
+        CastSessionManager.initialize(applicationContext)
         SubtitleFileCache.initialize(applicationContext)
         ProfileStorage.initialize(applicationContext)
         AvatarStorage.initialize(applicationContext)

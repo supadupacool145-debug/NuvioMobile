@@ -27,6 +27,7 @@ import com.nuvio.app.features.details.MetaDetailsRepository
 import com.nuvio.app.features.details.MetaScreenSettingsRepository
 import com.nuvio.app.features.p2p.P2pSettingsRepository
 import com.nuvio.app.features.p2p.P2pStreamingEngine
+import com.nuvio.app.features.player.cast.PlatformCast
 import com.nuvio.app.features.watched.WatchedRepository
 import com.nuvio.app.features.watchprogress.WatchProgressRepository
 import nuvio.composeapp.generated.resources.Res
@@ -79,6 +80,8 @@ internal fun PlayerScreenContent(args: PlayerScreenArgs) {
 
     val runtime = remember { PlayerScreenRuntime(args) }
     runtime.args = args
+
+    val castConnection by PlatformCast.connection.collectAsStateWithLifecycle()
 
     // The engine publishes a playback snapshot every 250ms. Reading the raw snapshot from this
     // scope would recompose the whole player subtree four times per second, so the values
@@ -186,9 +189,10 @@ internal fun PlayerScreenContent(args: PlayerScreenArgs) {
         }
         runtime.resetIdentityStateIfNeeded()
 
-        EnterImmersivePlayerMode(keepScreenAwake = keepScreenAwake)
+        // The picture is on the TV while casting, so the phone may turn its screen off.
+        EnterImmersivePlayerMode(keepScreenAwake = keepScreenAwake && !castConnection.connected)
         ManagePlayerPictureInPicture(
-            isPlaying = isPlaying,
+            isPlaying = isPlaying && !castConnection.connected,
             videoSize = videoSize,
         )
         runtime.BindPlayerRuntimeEffects()

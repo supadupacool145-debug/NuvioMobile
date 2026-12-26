@@ -30,6 +30,7 @@ kmpalette = "4.0.0-beta02"
 ktor = "3.4.1"
 material3 = "1.13.0"
 androidx-media3 = "1.8.0"
+google-cast = "22.1.0"
 mpv-android-lib = "0.2.2"
 supabase = "3.4.1"
 quickjsKt = "1.0.15"
@@ -89,6 +90,7 @@ androidx-media3-datasource-okhttp = { module = "androidx.media3:media3-datasourc
 androidx-media3-decoder = { module = "androidx.media3:media3-decoder", version.ref = "androidx-media3" }
 androidx-media3-ui = { module = "androidx.media3:media3-ui", version.ref = "androidx-media3" }
 androidx-media3-session = { module = "androidx.media3:media3-session", version.ref = "androidx-media3" }
+google-cast-framework = { module = "com.google.android.gms:play-services-cast-framework", version.ref = "google-cast" }
 androidx-media3-common = { module = "androidx.media3:media3-common", version.ref = "androidx-media3" }
 androidx-media3-container = { module = "androidx.media3:media3-container", version.ref = "androidx-media3" }
 androidx-media3-extractor = { module = "androidx.media3:media3-extractor", version.ref = "androidx-media3" }

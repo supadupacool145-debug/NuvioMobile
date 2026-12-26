@@ -2697,4 +2697,7 @@
     </plurals>
     <string name="player_android_libmpv_output_gpu_next_desc">Modern libmpv renderer with higher quality processing.</string>
     <string name="player_android_libmpv_output_gpu_desc">Compatibility renderer for devices that have issues with GPU next.</string>
+    <string name="cast_playing_on">Playing on %1$s</string>
+    <string name="cast_your_tv">your TV</string>
+    <string name="cast_unsupported_stream">Your TV can't play this stream. Pick another source. MP4 with H.264 video works best.</string>
 </resources>
