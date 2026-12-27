@@ -34,6 +34,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.cast_playing_on
+import nuvio.composeapp.generated.resources.cast_preparing
 import nuvio.composeapp.generated.resources.cast_unsupported_stream
 import nuvio.composeapp.generated.resources.cast_your_tv
 import org.jetbrains.compose.resources.stringResource
@@ -67,6 +68,7 @@ internal actual fun CastPlayerSurface(
 ) {
     val connection by CastSessionManager.connection.collectAsStateWithLifecycle()
     val failed by CastSessionManager.failed.collectAsStateWithLifecycle()
+    val preparing by CastSessionManager.preparing.collectAsStateWithLifecycle()
     val latestOnControllerReady by rememberUpdatedState(onControllerReady)
     val latestOnSnapshot by rememberUpdatedState(onSnapshot)
     val controller = remember { CastPlayerController() }
@@ -87,7 +89,7 @@ internal actual fun CastPlayerSurface(
 
     Box(modifier.background(Color.Black), contentAlignment = Alignment.TopCenter) {
         Column(
-            modifier = Modifier.fillMaxWidth(0.7f).fillMaxHeight(0.38f).padding(top = 24.dp),
+            modifier = Modifier.fillMaxWidth(0.7f).fillMaxHeight(0.45f).padding(top = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -100,11 +102,25 @@ internal actual fun CastPlayerSurface(
                 color = Color.White,
                 textAlign = TextAlign.Center,
             )
+            if (preparing) {
+                Text(
+                    text = stringResource(Res.string.cast_preparing),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White.copy(alpha = 0.75f),
+                    textAlign = TextAlign.Center,
+                )
+            }
             if (failed) {
                 Text(
                     text = stringResource(Res.string.cast_unsupported_stream),
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color.White.copy(alpha = 0.75f),
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = CastSessionManager.details,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.5f),
                     textAlign = TextAlign.Center,
                 )
             }

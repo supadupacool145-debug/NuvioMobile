@@ -260,6 +260,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi(
                             startPositionMs = playbackSnapshot.positionMs
                                 .takeIf { it > 0L && playbackSnapshotKey == playbackKey }
                                 ?: activeInitialPositionMs.coerceAtLeast(0L),
+                            audioLanguages = preferredAudioLanguageTargets,
                         )
                     }
                     CastPlayerSurface(

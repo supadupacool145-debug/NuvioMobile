@@ -1,5 +1,6 @@
 package com.nuvio.app.features.player
 
+import com.nuvio.app.features.player.cast.orderedForConnectedTv
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -59,8 +60,9 @@ internal fun PlayerStreamList(
         StreamBadgeSettingsRepository.ensureLoaded()
         StreamBadgeSettingsRepository.uiState
     }.collectAsStateWithLifecycle()
-    val streams = streamsUiState.allStreams
-    val visibleGroups = streamsUiState.filteredGroups
+    val orderedState = streamsUiState.orderedForConnectedTv()
+    val streams = orderedState.allStreams
+    val visibleGroups = orderedState.filteredGroups
     val listState = rememberLazyListState()
     var userScrolledList by remember { mutableStateOf(false) }
     var scrolledToCurrent by remember { mutableStateOf(false) }

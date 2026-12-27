@@ -26,6 +26,8 @@ internal data class CastRequest(
     val subtitle: String?,
     val artworkUrl: String?,
     val startPositionMs: Long,
+    /** Preferred sound languages, best first. */
+    val audioLanguages: List<String> = emptyList(),
 )
 
 /** Google Cast device picker. Draws nothing where casting is not supported. */

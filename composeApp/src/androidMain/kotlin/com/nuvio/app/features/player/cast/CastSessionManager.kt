@@ -7,6 +7,8 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.util.Log
+import com.google.android.gms.cast.HlsSegmentFormat
+import com.google.android.gms.cast.HlsVideoSegmentFormat
 import com.google.android.gms.cast.MediaInfo
 import com.google.android.gms.cast.MediaLoadRequestData
 import com.google.android.gms.cast.MediaMetadata
@@ -19,6 +21,9 @@ import com.google.android.gms.cast.framework.SessionManagerListener
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
 import com.google.android.gms.common.images.WebImage
 import com.nuvio.app.features.player.PlayerPlaybackSnapshot
+import com.nuvio.app.features.player.cast.convert.HlsConverter
+import com.nuvio.app.features.player.cast.convert.MatroskaFile
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -31,12 +36,28 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val TAG = "NuvioCast"
 private const val SubtitleTrackId = 1L
-private const val FallbackContentType = "video/mp4"
+
+/** One way to offer a stream to the TV. */
+private sealed interface Delivery {
+    val contentType: String
+
+    /** The TV fetches the link itself. */
+    data class Direct(override val contentType: String) : Delivery
+
+    /** The phone passes the file on unchanged. */
+    data class Relayed(override val contentType: String) : Delivery
+
+    /** The phone repackages the film as HLS. */
+    class Converted(val converter: HlsConverter, val format: String) : Delivery {
+        override val contentType = "application/x-mpegURL"
+    }
+}
 
 /** Owns the Cast session. Everything here runs on the main thread, as the Cast SDK requires. */
 internal object CastSessionManager {
@@ -48,6 +69,14 @@ internal object CastSessionManager {
     /** The TV refused the current stream in every way it was offered. */
     val failed: StateFlow<Boolean> = mutableFailed.asStateFlow()
 
+    private val mutablePreparing = MutableStateFlow(false)
+    /** The phone is still reading or converting before the TV can start. */
+    val preparing: StateFlow<Boolean> = mutablePreparing.asStateFlow()
+
+    /** What the film consists of and what the TV answered, for finding out why something failed. */
+    var details: String = ""
+        private set
+
     private var appContext: Context? = null
     private var session: CastSession? = null
     private var relay: CastRelayServer? = null
@@ -58,6 +87,7 @@ internal object CastSessionManager {
     private var request: CastRequest? = null
     private var subtitleUrl: String? = null
     private var attempt = 0
+    private var deliveries: List<Delivery> = emptyList()
     private var loadSettled = false
     private var usesRelay = false
     private var lastPositionMs = 0L
@@ -86,6 +116,8 @@ internal object CastSessionManager {
         request = next
         subtitleUrl = subtitle
         attempt = 0
+        details = ""
+        dropDeliveries()
         lastPositionMs = next.startPositionMs
         load(next.startPositionMs, playWhenReady)
     }
@@ -119,6 +151,7 @@ internal object CastSessionManager {
         loadJob?.cancel()
         client?.stop()
         request = null
+        dropDeliveries()
         stopRelay()
     }
 
@@ -154,25 +187,38 @@ internal object CastSessionManager {
         loadSettled = false
         loadJob?.cancel()
         loadJob = scope.launch {
-            // First as the stream is; then through the phone and labelled as MP4, which gets past
-            // servers that send no usable type and receivers that refuse a type by name.
-            val throughPhone = currentAttempt > 0 || current.headers.isNotEmpty() || isPhoneOnlySource(current.sourceUrl)
-            val contentType = if (currentAttempt == 0) {
-                castContentType(current.sourceUrl, current.streamType, current.filename)
-            } else {
-                FallbackContentType
+            mutablePreparing.value = true
+            if (deliveries.isEmpty()) {
+                deliveries = withContext(Dispatchers.IO) {
+                    val planned = planDeliveries(current)
+                    // Nobody is waiting for the answer any more.
+                    if (!isActive) planned.forEach { (it as? Delivery.Converted)?.converter?.close() }
+                    planned
+                }
             }
+            val delivery = deliveries[currentAttempt]
+            val throughPhone = delivery !is Delivery.Direct
+            val contentType = delivery.contentType
             val vtt = subtitle?.let { url -> withContext(Dispatchers.IO) { fetchWebVtt(url) } }
             val server = if (throughPhone || vtt != null) withContext(Dispatchers.IO) { relayServer() } else null
             if (throughPhone && server == null) return@launch fail("no local network address")
             server?.clear()
             usesRelay = throughPhone
-            val videoUrl = if (throughPhone) {
-                server!!.addVideo(current.sourceUrl, current.headers, contentType)
-            } else {
-                current.sourceUrl
-            }
             updateLocks()
+            val videoUrl = when (delivery) {
+                is Delivery.Direct -> current.sourceUrl
+                is Delivery.Relayed -> server!!.addVideo(current.sourceUrl, current.headers, contentType)
+                is Delivery.Converted -> {
+                    val ready = withContext(Dispatchers.IO) {
+                        runCatching { delivery.converter.prepare(positionMs, delivery.format) }
+                    }
+                    ready.exceptionOrNull()?.let { error ->
+                        Log.w(TAG, "Conversion failed", error)
+                        return@launch onRejected(positionMs, playWhenReady, "conversion: ${error.message}")
+                    }
+                    server!!.addConverted(delivery.converter, delivery.format)
+                }
+            }
             val remote = client ?: return@launch
 
             val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
@@ -184,6 +230,11 @@ internal object CastSessionManager {
                 .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
                 .setContentType(contentType)
                 .setMetadata(metadata)
+            if (delivery is Delivery.Converted) {
+                val fragmented = delivery.format == "m4s"
+                media.setHlsSegmentFormat(if (fragmented) HlsSegmentFormat.FMP4 else HlsSegmentFormat.TS)
+                media.setHlsVideoSegmentFormat(if (fragmented) HlsVideoSegmentFormat.FMP4 else HlsVideoSegmentFormat.MPEG2_TS)
+            }
             val load = MediaLoadRequestData.Builder()
                 .setAutoplay(playWhenReady)
                 .setCurrentTime(positionMs.coerceAtLeast(0L))
@@ -201,6 +252,7 @@ internal object CastSessionManager {
                 )
                 load.setActiveTrackIds(longArrayOf(SubtitleTrackId))
             }
+            mutablePreparing.value = false
             Log.i(TAG, "Loading attempt=$currentAttempt type=$contentType relay=$throughPhone subtitles=${vtt != null}")
             remote.load(load.setMediaInfo(media.build()).build()).setResultCallback { result ->
                 if (request !== current || attempt != currentAttempt || subtitleUrl != subtitle) return@setResultCallback
@@ -215,19 +267,73 @@ internal object CastSessionManager {
     }
 
     private fun onRejected(positionMs: Long, playWhenReady: Boolean, reason: String) {
-        val current = request ?: return
-        if (attempt == 0 && canRelay(castContentType(current.sourceUrl, current.streamType, current.filename))) {
-            Log.i(TAG, "Trying again through the phone: $reason")
-            attempt = 1
+        if (request == null) return
+        val name = when (val tried = deliveries.getOrNull(attempt)) {
+            is Delivery.Converted -> "converted ${tried.format}"
+            is Delivery.Relayed -> "through phone ${tried.contentType}"
+            is Delivery.Direct -> "direct ${tried.contentType}"
+            null -> "none"
+        }
+        details += "\n$name: $reason"
+        if (attempt < deliveries.lastIndex) {
+            Log.i(TAG, "$name was refused: $reason")
+            attempt++
             load(positionMs, playWhenReady)
         } else {
             fail(reason)
         }
     }
 
+    /** Looks inside the file, since names are often wrong or missing. Ordered from most to least likely to play. */
+    private fun planDeliveries(current: CastRequest): List<Delivery> {
+        val named = castContentType(current.sourceUrl, current.streamType, current.filename)
+        val phoneOnly = current.headers.isNotEmpty() || isPhoneOnlySource(current.sourceUrl)
+        if (!canRelay(named)) return listOf(if (phoneOnly) Delivery.Relayed(named) else Delivery.Direct(named))
+        val plain = buildList {
+            if (!phoneOnly) add(Delivery.Direct(named))
+            add(Delivery.Relayed("video/mp4"))
+            if (named != "video/mp4") add(Delivery.Relayed(named))
+        }
+        val context = appContext ?: return plain
+        return try {
+            val source = byteSource(current.sourceUrl, current.headers)
+            val head = ByteArray(4)
+            source.open(0).use { input ->
+                var read = 0
+                while (read < head.size) read += input.read(head, read, head.size - read).takeIf { it > 0 } ?: break
+            }
+            if (MatroskaFile.isMatroska(head)) {
+                val folder = File(context.cacheDir, "cast/${System.nanoTime()}")
+                val converter = HlsConverter(source, folder, current.audioLanguages, CastAudioTranscoder::create)
+                details = "MKV ${converter.description}"
+                Log.i(TAG, details)
+                buildList {
+                    if (converter.canUseTs) add(Delivery.Converted(converter, "ts"))
+                    add(Delivery.Converted(converter, "m4s"))
+                    addAll(plain)
+                }
+            } else {
+                details = "Not MKV (${head.joinToString("") { "%02x".format(it) }}), named $named"
+                plain
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not look inside the file", error)
+            details = "Could not convert: ${error.message}"
+            plain
+        }
+    }
+
+    private fun dropDeliveries() {
+        val old = deliveries.filterIsInstance<Delivery.Converted>().map { it.converter }.distinct()
+        deliveries = emptyList()
+        // Closing waits for a running conversion, which must not hold up the screen.
+        if (old.isNotEmpty()) scope.launch(Dispatchers.IO) { old.forEach(HlsConverter::close) }
+    }
+
     private fun fail(reason: String) {
         Log.w(TAG, "The TV did not accept the stream: $reason")
         loadSettled = true
+        mutablePreparing.value = false
         mutableFailed.value = true
     }
 
@@ -246,6 +352,8 @@ internal object CastSessionManager {
         subtitleUrl = null
         loadSettled = false
         mutableFailed.value = false
+        mutablePreparing.value = false
+        dropDeliveries()
         mutableConnection.value = CastConnection()
         stopRelay()
     }

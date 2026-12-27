@@ -13,6 +13,11 @@ adb shell pidof com.nuviocast.app
 echo "App is running"
 
 adb install "$(find test -name '*androidTest*.apk' | head -1)"
-adb shell am instrument -w -e class com.nuvio.app.CastButtonTest \
-  "$(adb shell pm list instrumentation | grep nuviocast | head -1 | sed -E 's/instrumentation:([^ ]+).*/\1/')" | tee cast-test.txt
-grep -q 'OK (1 test)' cast-test.txt
+RUNNER=$(adb shell pm list instrumentation | grep nuviocast | head -1 | sed -E 's/instrumentation:([^ ]+).*/\1/')
+for TEST in CastButtonTest CastConversionTest; do
+  adb shell am instrument -w -e class "com.nuvio.app.$TEST" "$RUNNER" | tee cast-test.txt
+  adb logcat -d | grep -E 'NuvioCast' | tail -40 || true
+  grep -q 'OK (1 test)' cast-test.txt
+done
+adb pull /sdcard/Android/data/com.nuviocast.app/files/cast converted
+bash scripts/cast-check-sound.sh converted testFixtures/cast

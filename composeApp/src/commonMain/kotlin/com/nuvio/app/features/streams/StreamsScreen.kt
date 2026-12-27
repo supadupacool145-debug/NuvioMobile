@@ -1,5 +1,7 @@
 package com.nuvio.app.features.streams
 
+import com.nuvio.app.features.player.cast.orderedForConnectedTv
+import com.nuvio.app.features.player.cast.PlatformCastButton
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -305,6 +307,14 @@ fun StreamsScreen(
             )
         }
 
+        // Connecting before choosing puts the streams that suit the TV first.
+        PlatformCastButton(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(LocalVerticalBarPadding.current)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.End))
+                .padding(end = 12.dp, top = if (useNativeNavigation) 52.dp else 4.dp),
+        )
 
         StreamActionsSheet(
             stream = streamActionsTarget,
@@ -698,7 +708,7 @@ internal fun StreamList(
     resumeProgressFraction: Float?,
     modifier: Modifier = Modifier,
 ) {
-    val filteredGroups = uiState.filteredGroups
+    val filteredGroups = uiState.orderedForConnectedTv().filteredGroups
     val hasGroups = filteredGroups.isNotEmpty()
     val hasAnyStreams = filteredGroups.any { it.streams.isNotEmpty() }
     val anyLoading = filteredGroups.any { it.isLoading }

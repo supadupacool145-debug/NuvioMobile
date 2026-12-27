@@ -1,5 +1,6 @@
 package com.nuvio.app.features.player.cast
 
+import com.nuvio.app.features.player.cast.convert.HlsConverter
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.IOException
@@ -10,8 +11,6 @@ import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.URI
-import java.net.URL
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
@@ -24,6 +23,7 @@ internal class CastRelayServer(private val address: InetAddress) {
     private sealed interface Entry {
         data class Remote(val url: String, val headers: Map<String, String>, val contentType: String) : Entry
         data class LocalFile(val file: File, val contentType: String) : Entry
+        class Converted(val converter: HlsConverter) : Entry
         class Text(val body: ByteArray, val contentType: String) : Entry
     }
 
@@ -56,13 +56,13 @@ internal class CastRelayServer(private val address: InetAddress) {
     }
 
     fun addVideo(url: String, headers: Map<String, String>, contentType: String): String {
-        val entry = if (url.startsWith("file:") || url.startsWith("/")) {
-            Entry.LocalFile(if (url.startsWith("/")) File(url) else File(URI(url)), contentType)
-        } else {
-            Entry.Remote(url, headers, contentType)
-        }
+        val entry = localFile(url)?.let { Entry.LocalFile(it, contentType) } ?: Entry.Remote(url, headers, contentType)
         return publish(entry, "video")
     }
+
+    /** The playlist of a converted film; [format] is one that the converter offers. */
+    fun addConverted(converter: HlsConverter, format: String): String =
+        publish(Entry.Converted(converter), "master-$format.m3u8")
 
     fun addSubtitle(webVtt: String): String =
         publish(Entry.Text(webVtt.toByteArray(), "text/vtt; charset=utf-8"), "subtitle.vtt")
@@ -94,7 +94,8 @@ internal class CastRelayServer(private val address: InetAddress) {
         }
         val method = requestLine[0]
         val output = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
-        val entry = entries[requestLine[1].trim('/').substringBefore('/')]
+        val path = requestLine[1].substringBefore('?').trim('/')
+        val entry = entries[path.substringBefore('/')]
         when {
             method == "OPTIONS" -> output.writeHead(204, "No Content", emptyMap())
             method != "GET" && method != "HEAD" -> output.writeHead(405, "Method Not Allowed", mapOf("Content-Length" to "0"))
@@ -104,11 +105,33 @@ internal class CastRelayServer(private val address: InetAddress) {
                     output.writeHead(200, "OK", mapOf("Content-Type" to entry.contentType, "Content-Length" to "${entry.body.size}"))
                     if (method == "GET") output.write(entry.body)
                 }
+                is Entry.Converted -> serveConverted(entry.converter, path.substringAfter('/', ""), method, output)
                 is Entry.LocalFile -> serveFile(entry, method, headers["range"], output)
                 is Entry.Remote -> serveRemote(entry, method, headers["range"], output)
             }
         }
         output.flush()
+    }
+
+    private fun serveConverted(converter: HlsConverter, name: String, method: String, output: OutputStream) {
+        val format = name.substringAfterLast('.')
+        val body: Pair<String, ByteArray> = try {
+            when {
+                name.startsWith("master-") -> PLAYLIST_TYPE to
+                    converter.masterPlaylist(name.removePrefix("master-").removeSuffix(".m3u8")).toByteArray()
+                format == "m3u8" -> PLAYLIST_TYPE to converter.mediaPlaylist(name.removeSuffix(".m3u8")).toByteArray()
+                name == "init.mp4" -> "video/mp4" to converter.initSegment()
+                else -> {
+                    val index = name.substringBefore('.').toIntOrNull() ?: -1
+                    (if (format == "ts") "video/mp2t" else "video/mp4") to converter.segment(index, format).readBytes()
+                }
+            }
+        } catch (_: Exception) {
+            // The player asks again, by when a slow download may have caught up.
+            return output.writeHead(503, "Not Ready", mapOf("Content-Length" to "0"))
+        }
+        output.writeHead(200, "OK", mapOf("Content-Type" to body.first, "Content-Length" to "${body.second.size}"))
+        if (method == "GET") output.write(body.second)
     }
 
     private fun serveFile(entry: Entry.LocalFile, method: String, range: String?, output: OutputStream) {
@@ -143,7 +166,7 @@ internal class CastRelayServer(private val address: InetAddress) {
 
     private fun serveRemote(entry: Entry.Remote, method: String, range: String?, output: OutputStream) {
         val connection = try {
-            openFollowingRedirects(entry, range)
+            openFollowingRedirects(entry.url, entry.headers, range)
         } catch (_: IOException) {
             return output.writeHead(502, "Bad Gateway", mapOf("Content-Length" to "0"))
         }
@@ -165,34 +188,9 @@ internal class CastRelayServer(private val address: InetAddress) {
             connection.disconnect()
         }
     }
-
-    // HttpURLConnection does not follow redirects between http and https, which debrid links use.
-    private fun openFollowingRedirects(entry: Entry.Remote, range: String?): HttpURLConnection {
-        var url = URL(entry.url)
-        val origin = url.host
-        repeat(8) {
-            val connection = url.openConnection() as HttpURLConnection
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 15_000
-            // A torrent can take a while to fetch the pieces of a new position.
-            connection.readTimeout = 60_000
-            connection.setRequestProperty("Accept-Encoding", "identity")
-            entry.headers.forEach { (name, value) ->
-                val credential = name.equals("Authorization", true) || name.equals("Cookie", true)
-                if (!name.equals("Range", true) && (!credential || url.host == origin)) {
-                    connection.setRequestProperty(name, value)
-                }
-            }
-            range?.let { connection.setRequestProperty("Range", it) }
-            val location = connection.getHeaderField("Location")
-            if (connection.responseCode !in 300..399 || location == null) return connection
-            connection.disconnect()
-            url = URL(url, location)
-            if (url.protocol != "http" && url.protocol != "https") throw IOException("Unsupported redirect")
-        }
-        throw IOException("Too many redirects")
-    }
 }
+
+private const val PLAYLIST_TYPE = "application/x-mpegURL"
 
 /** The inclusive span asked for by a single `bytes=` range, or null when it cannot be served. */
 internal fun parseByteRange(header: String, total: Long): LongRange? {
