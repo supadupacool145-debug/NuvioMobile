@@ -208,7 +208,9 @@ class HlsConverter(
         val config = copiedAudio ?: return transcoder?.convert(frame.data, frame.timeUs).orEmpty()
         // Matroska rounds times to milliseconds; counting samples keeps the sound free of tiny gaps.
         val stored = frame.timeUs * config.sampleRate / 1_000_000
-        val position = nextAudioPosition.takeIf { it >= 0 && kotlin.math.abs(it - stored) < config.sampleRate / 20 } ?: stored
+        val position = nextAudioPosition.takeIf {
+            it >= 0 && (!frame.hasOwnTime || kotlin.math.abs(it - stored) < config.sampleRate / 20)
+        } ?: stored
         nextAudioPosition = position + config.samplesPerFrame
         return listOf(AacFrame(position, frame.data))
     }

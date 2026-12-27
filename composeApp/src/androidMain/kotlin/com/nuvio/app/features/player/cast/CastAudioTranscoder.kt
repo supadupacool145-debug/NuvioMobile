@@ -388,9 +388,15 @@ private class AacEncoder(private val rate: Int) {
         while (true) {
             val index = codec.dequeueOutputBuffer(info, timeoutUs)
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                // Encoders start with some silence of their own.
+                // Encoders start with some silence of their own. Android's own one has 2048 samples of it
+                // and does not say so.
                 val format = codec.outputFormat
-                if (format.containsKey(MediaFormat.KEY_ENCODER_DELAY)) delay = format.getInteger(MediaFormat.KEY_ENCODER_DELAY)
+                val reported = if (format.containsKey(MediaFormat.KEY_ENCODER_DELAY)) format.getInteger(MediaFormat.KEY_ENCODER_DELAY) else 0
+                delay = when {
+                    reported > 0 -> reported
+                    codec.name.contains("android", true) || codec.name.contains("google", true) -> 2_048
+                    else -> 1_024
+                }
                 Log.i("NuvioCast", "AAC encoder ${codec.name} delay=$delay")
             } else if (index >= 0) {
                 val output = codec.getOutputBuffer(index)
