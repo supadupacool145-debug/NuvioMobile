@@ -199,15 +199,17 @@ private class FfmpegPcmDecoder(mime: String, track: AudioTrackInfo) : PcmDecoder
     }
 }
 
-private class MediaCodecPcmDecoder(mime: String, track: AudioTrackInfo) : PcmDecoder {
-    private val codec = MediaCodec.createDecoderByType(mime)
+private class MediaCodecPcmDecoder(private val mime: String, private val track: AudioTrackInfo) : PcmDecoder {
+    private var codec = start()
+    private var restarts = 0
     private val info = MediaCodec.BufferInfo()
     private var channels = track.channels
     private var rate = track.sampleRate
     private var isFloat = false
     private var samples = FloatArray(0)
 
-    init {
+    private fun start(): MediaCodec {
+        val codec = MediaCodec.createDecoderByType(mime)
         try {
             val format = MediaFormat.createAudioFormat(mime, track.sampleRate, track.channels)
             setupData(mime, track.codecPrivate).forEachIndexed { index, data ->
@@ -215,6 +217,7 @@ private class MediaCodecPcmDecoder(mime: String, track: AudioTrackInfo) : PcmDec
             }
             codec.configure(format, null, null, 0)
             codec.start()
+            return codec
         } catch (error: Exception) {
             codec.release()
             throw error
@@ -222,6 +225,20 @@ private class MediaCodecPcmDecoder(mime: String, track: AudioTrackInfo) : PcmDec
     }
 
     override fun decode(data: ByteArray, timeUs: Long, sink: PcmSink) {
+        // Android's Vorbis decoder expects the page's sample count after each packet; -1 means unknown.
+        val packet = if (mime == "audio/vorbis") data + ByteArray(4) { -1 } else data
+        try {
+            queue(packet, timeUs, sink)
+        } catch (error: IllegalStateException) {
+            // One damaged frame must not end the sound of the whole film.
+            if (++restarts > 20) throw error
+            Log.w("NuvioCast", "Sound decoder restarted", error)
+            runCatching { codec.release() }
+            codec = start()
+        }
+    }
+
+    private fun queue(data: ByteArray, timeUs: Long, sink: PcmSink) {
         repeat(200) {
             val index = codec.dequeueInputBuffer(10_000)
             if (index >= 0) {

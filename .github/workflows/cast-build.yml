@@ -29,7 +29,7 @@ jobs:
           cache-read-only: false
       - run: touch local.properties
       - name: Test
-        run: ./gradlew :composeApp:testAndroidHostTest --tests '*cast*' --tests '*Cast*' -Pnuvio.android.distribution=full -Pnuvio.ios.distribution=appstore
+        run: ./gradlew :composeApp:testAndroidHostTest --tests 'com.nuvio.app.features.player.cast.*' -Pnuvio.android.distribution=full -Pnuvio.ios.distribution=appstore
       - name: Show failures
         if: failure()
         run: find composeApp/build/test-results -name '*Cast*.xml' -exec grep -A45 '<failure' {} +
