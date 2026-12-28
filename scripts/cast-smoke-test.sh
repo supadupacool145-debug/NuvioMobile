@@ -10,6 +10,7 @@ adb exec-out screencap -p > launch.png
 adb logcat -d | grep -E 'NuvioCast|CastContext|FATAL EXCEPTION|AndroidRuntime' | tail -40 || true
 adb shell pidof com.nuviocast.app
 ! adb logcat -d -b crash | grep -q com.nuviocast.app
+adb shell uiautomator dump /sdcard/ui.xml > /dev/null && adb shell cat /sdcard/ui.xml | grep -oE 'text="[^"]+"' | head -20 || true
 echo "App is running"
 
 adb install "$(find test -name '*androidTest*.apk' | head -1)"
