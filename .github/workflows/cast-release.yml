@@ -1,0 +1,31 @@
+name: Publish an earlier Nuvio Cast build
+
+# Releases an APK that has already been built and tested. Edit the two values and push.
+on:
+  push:
+    branches: [chromecast]
+    paths: [.github/workflows/cast-release.yml]
+
+env:
+  BUILD_RUN: 52557726625
+  BUILD_COMMIT: 5fd4e2474ecab167a0f5f45bce0421df34faa470
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: nuvio-cast.apk
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
+          skip-decompress: true
+          path: built
+      - run: bash scripts/cast-publish.sh built/*.apk "$BUILD_COMMIT" .github/cast-release-notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

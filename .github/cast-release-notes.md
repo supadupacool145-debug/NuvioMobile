@@ -1,0 +1,15 @@
+Nuvio for Android phones, with a cast button that plays on a Chromecast or Android TV.
+
+**Install:** download the `.apk` below on your phone and open it. If you already have Nuvio Cast, it updates in place and keeps your addons. Needs a 64-bit ARM phone, which is nearly every recent one.
+
+**What this version of Nuvio adds**
+- Cast button on the stream list and in the player, with playback controlled from the phone
+- MKV files are converted on the phone while they play, for TVs that can't open them
+- Streams that suit the TV are listed first, with English subtitles at the top
+- Subtitles on the TV
+- Reconnects by itself if the TV drops out
+- Skipping gets the new spot ready before the TV jumps to it
+
+The phone has to stay on and on the same Wi-Fi as the TV while casting.
+
+Unofficial build based on [NuvioMobile](https://github.com/NuvioMedia/NuvioMobile), under the same GPL-3.0 license. The source for this version is on the `chromecast` branch and in the source files attached below.

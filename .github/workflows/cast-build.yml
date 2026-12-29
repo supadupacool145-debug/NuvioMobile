@@ -3,6 +3,11 @@ name: Build Nuvio Cast APK
 on:
   push:
     branches: [chromecast]
+    paths-ignore:
+      - .github/workflows/cast-build.yml
+      - .github/workflows/cast-release.yml
+      - .github/cast-release-notes.md
+      - scripts/cast-publish.sh
   workflow_dispatch:
 
 permissions:
@@ -144,3 +149,21 @@ jobs:
         with:
           path: launch.png
           archive: false
+
+  publish:
+    needs: [build, test, launch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: nuvio-cast.apk
+          skip-decompress: true
+          path: built
+      - run: bash scripts/cast-publish.sh built/*.apk "$GITHUB_SHA" .github/cast-release-notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
