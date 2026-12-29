@@ -100,7 +100,6 @@ internal object CastSessionManager {
     private var deliveries: List<Delivery> = emptyList()
     private var loadSettled = false
     private var usesRelay = false
-    private var loadedPositionMs = 0L
 
     // Subtitles: an external file goes before a track of the film. -1 is none.
     private var embeddedIndex = -1
@@ -113,6 +112,11 @@ internal object CastSessionManager {
     val reconnecting: StateFlow<Boolean> = mutableReconnecting.asStateFlow()
     private var reconnectJob: Job? = null
     private var routeId: String? = null
+    private var seekJob: Job? = null
+    private var pendingSeekMs: Long? = null
+    private var playAfterSeek = false
+    /** The current way of offering the film has played, so a later error is not about its format. */
+    private var hasPlayed = false
     private val recentDrops = ArrayDeque<Long>()
     private val recentBreaks = ArrayDeque<Long>()
 
@@ -141,6 +145,7 @@ internal object CastSessionManager {
         subtitleUrl = subtitle
         attempt = 0
         details = ""
+        hasPlayed = false
         embeddedIndex = -1
         dropDeliveries()
         lastPositionMs = next.startPositionMs
@@ -206,24 +211,72 @@ internal object CastSessionManager {
 
     private fun LongArray?.orEmptyIds(): List<Long> = this?.toList().orEmpty()
 
-    fun resume() { client?.play() }
+    fun resume() {
+        // During a jump the TV starts by itself once the new place is ready.
+        if (pendingSeekMs != null) playAfterSeek = true else client?.play()
+    }
 
-    fun pause() { client?.pause() }
+    fun pause() {
+        playAfterSeek = false
+        client?.pause()
+    }
 
     fun seekTo(positionMs: Long) {
-        client?.seek(MediaSeekOptions.Builder().setPosition(positionMs.coerceAtLeast(0L)).build())
+        val remote = client ?: return
+        val target = positionMs.coerceAtLeast(0L)
+        val delivery = (deliveries.getOrNull(attempt) as? Delivery.Converted)?.takeIf { loadSettled }
+        if (delivery == null) {
+            remote.seek(MediaSeekOptions.Builder().setPosition(target).build())
+            return
+        }
+        if (pendingSeekMs == null) playAfterSeek = remote.isPlaying || remote.isBuffering
+        pendingSeekMs = target
+        lastPositionMs = target
+        seekJob?.cancel()
+        seekJob = scope.launch {
+            // Several quick skips become one jump.
+            delay(400)
+            // TVs give up on a place that is not there soon, so it is made ready before they hear of it.
+            if (!delivery.converter.isReady(target, delivery.format)) {
+                if (!remote.isPaused) remote.pause()
+                mutablePreparing.value = true
+                val deadline = SystemClock.elapsedRealtime() + 120_000
+                while (SystemClock.elapsedRealtime() < deadline) {
+                    val ready = withContext(Dispatchers.IO) {
+                        runCatching { delivery.converter.prepare(target, delivery.format) }
+                            .onFailure { Log.i(TAG, "Jump not ready: ${it.message}") }
+                            .isSuccess
+                    }
+                    if (ready) break
+                    delay(500)
+                }
+                mutablePreparing.value = false
+            }
+            val state = if (playAfterSeek) MediaSeekOptions.RESUME_STATE_PLAY else MediaSeekOptions.RESUME_STATE_PAUSE
+            remote.seek(MediaSeekOptions.Builder().setPosition(target).setResumeState(state).build())
+            // Until the TV reports the new place, the old one would flash up.
+            delay(1_500)
+            pendingSeekMs = null
+        }
+    }
+
+    private fun cancelSeek() {
+        seekJob?.cancel()
+        seekJob = null
+        pendingSeekMs = null
     }
 
     fun seekBy(offsetMs: Long) {
         val remote = client ?: return
         val end = remote.streamDuration.takeIf { it > 0L } ?: Long.MAX_VALUE
-        seekTo((remote.approximateStreamPosition + offsetMs).coerceIn(0L, end))
+        seekTo(((pendingSeekMs ?: remote.approximateStreamPosition) + offsetMs).coerceIn(0L, end))
     }
 
     fun setSpeed(speed: Float) { client?.setPlaybackRate(speed.coerceIn(0.5f, 2f).toDouble()) }
 
     /** Ends playback that cannot outlive the player screen, because the phone itself was the source. */
     fun onPlayerClosed() {
+        cancelSeek()
         if (!isPhoneOnlySource(request?.sourceUrl)) return
         loadJob?.cancel()
         client?.stop()
@@ -242,6 +295,16 @@ internal object CastSessionManager {
         val idle = status.playerState == MediaStatus.PLAYER_STATE_IDLE
         val ended = idle && status.idleReason == MediaStatus.IDLE_REASON_FINISHED
         val duration = remote.streamDuration.coerceAtLeast(0L)
+        if (remote.isPlaying && remote.approximateStreamPosition > 0L) hasPlayed = true
+        pendingSeekMs?.let { target ->
+            return PlayerPlaybackSnapshot(
+                isLoading = true,
+                isPlaying = playAfterSeek,
+                durationMs = duration,
+                positionMs = target,
+                bufferedPositionMs = target,
+            )
+        }
         val position = if (ended && duration > 0L) duration else remote.approximateStreamPosition.coerceAtLeast(0L)
         if (!idle) lastPositionMs = position
         return PlayerPlaybackSnapshot(
@@ -260,9 +323,9 @@ internal object CastSessionManager {
         val current = request ?: return
         val subtitle = subtitleUrl
         val currentAttempt = attempt
+        cancelSeek()
         mutableFailed.value = false
         loadSettled = false
-        loadedPositionMs = positionMs
         externalName = null
         appliedSubtitle = null
         loadJob?.cancel()
@@ -363,6 +426,7 @@ internal object CastSessionManager {
         if (attempt < deliveries.lastIndex) {
             Log.i(TAG, "$name was refused: $reason")
             attempt++
+            hasPlayed = false
             load(positionMs, playWhenReady)
         } else {
             fail(reason)
@@ -461,6 +525,7 @@ internal object CastSessionManager {
         session?.remoteMediaClient?.unregisterCallback(MediaCallback)
         session = null
         loadJob?.cancel()
+        cancelSeek()
         mutablePreparing.value = false
         mutableReconnecting.value = true
         reconnectJob = scope.launch(Dispatchers.Main) {
@@ -494,7 +559,7 @@ internal object CastSessionManager {
 
     /** Playback that worked and then broke, usually on a slow download, goes on from the same place. */
     private fun onPlaybackBroke() {
-        if (lastPositionMs - loadedPositionMs < 5_000 || !recentBreaks.allow(5)) {
+        if (!hasPlayed || !recentBreaks.allow(8)) {
             return onRejected(lastPositionMs, true, "playback error")
         }
         Log.w(TAG, "Playback broke at $lastPositionMs, going on")
@@ -514,6 +579,7 @@ internal object CastSessionManager {
     private fun onDisconnected() {
         reconnectJob?.cancel()
         reconnectJob = null
+        cancelSeek()
         mutableReconnecting.value = false
         session?.remoteMediaClient?.unregisterCallback(MediaCallback)
         session = null

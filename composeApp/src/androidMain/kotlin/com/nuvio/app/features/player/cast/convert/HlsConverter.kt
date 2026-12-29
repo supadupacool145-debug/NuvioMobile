@@ -65,6 +65,8 @@ class HlsConverter(
     @Volatile private var closed = false
     @Volatile private var lastRequested = 0
     @Volatile private var producing = -1
+    /** Where a jump in progress goes, or -1. */
+    @Volatile private var jumpTarget = -1
 
     val isHevc: Boolean get() = video.isHevc
     val durationMs: Long get() = parts.last().endUs / 1_000
@@ -190,20 +192,57 @@ class HlsConverter(
 
     fun initSegment(): ByteArray = writers.getValue("m4s").header()!!
 
-    /** Makes the segment at [positionMs] ready, so that the TV does not wait for it. */
-    fun prepare(positionMs: Long, format: String) {
-        val target = parts.indexOfLast { it.startUs <= positionMs * 1_000 }.coerceAtLeast(0)
-        segment(target, format)
+    /** The segments a player needs to start at [positionMs]: some also read just before it. */
+    private fun startingAt(positionMs: Long): IntRange {
+        fun at(ms: Long) = parts.indexOfLast { it.startUs <= ms * 1_000 }.coerceAtLeast(0)
+        return at(positionMs - 1_000)..minOf(at(positionMs) + 1, parts.lastIndex)
     }
 
+    fun isReady(positionMs: Long, format: String): Boolean = startingAt(positionMs).all { finished(it, format) != null }
+
+    /**
+     * Makes what is needed at [positionMs], so that the TV does not wait for it. A later call for
+     * another place ends this one with an exception.
+     */
+    fun prepare(positionMs: Long, format: String) {
+        val needed = startingAt(positionMs)
+        jumpTarget = needed.first
+        try {
+            needed.forEach { index ->
+                if (jumpTarget != needed.first) throw UnsupportedMediaException("Another jump")
+                make(index, format)
+            }
+        } finally {
+            if (jumpTarget == needed.first) jumpTarget = -1
+        }
+    }
+
+    /** What the TV asks for. During a jump it still asks for the old place, which must not get in the way. */
     fun segment(index: Int, format: String): File {
+        fun isLeftBehind() = jumpTarget.let { it >= 0 && index !in it..it + LOOKAHEAD }
+        if (isLeftBehind()) {
+            val deadline = System.nanoTime() + JUMP_WAIT_NS
+            while (isLeftBehind() && !closed && System.nanoTime() < deadline) {
+                finished(index, format)?.let { return it }
+                Thread.sleep(50)
+            }
+            return finished(index, format) ?: throw UnsupportedMediaException("Left behind")
+        }
+        return make(index, format, ::isLeftBehind)
+    }
+
+    private fun make(index: Int, format: String, isUnwanted: () -> Boolean = { false }): File {
         if (index !in parts.indices || format !in writers) throw UnsupportedMediaException("No such segment")
         lastRequested = index
         // A finished segment must not wait for the one being made, which can take long on a slow download.
         val result = finished(index, format) ?: run {
             // After a jump, what is being made is no longer wanted.
             if (producing.let { it >= 0 && index !in it..it + LOOKAHEAD }) reader.close()
-            synchronized(lock) { produce(index, format) }
+            synchronized(lock) {
+                // A jump may have started while this waited for its turn.
+                if (isUnwanted()) throw UnsupportedMediaException("Left behind")
+                produce(index, format)
+            }
         }
         if (!closed) runCatching { ahead.execute { produceAhead(index, format) } }
         return result
@@ -382,7 +421,9 @@ class HlsConverter(
 
         private const val TARGET_US = 4_000_000L
         private const val TOLERANCE_US = 600L
-        private const val KEPT_BEHIND = 3
+        /** About a minute, so that skipping back is instant. */
+        private const val KEPT_BEHIND = 15
+        private const val JUMP_WAIT_NS = 25_000_000_000L
         /** About half a minute, to ride out a slow moment of a download. */
         private const val LOOKAHEAD = 7
         private val BIBLIOGRAPHIC = mapOf(
