@@ -3,6 +3,7 @@ package com.nuvio.app.features.player.cast.convert
 import java.io.Closeable
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /** Turns one audio codec into AAC. Called from one thread at a time. */
@@ -42,6 +43,14 @@ class HlsConverter(
     private val audio: AacConfig?
     private var transcoder: AudioTranscoder? = null
 
+    private val textTracks = file.tracks.filter(SubtitleText::supports).take(MAX_SUBTITLES)
+    /** Per part, the finished cues of each text track. Small enough to keep for the whole film. */
+    private val texts = ConcurrentHashMap<Int, List<String>>()
+    private val external = arrayOfNulls<String>(EXTERNAL_SLOTS)
+    private var externalCount = 0
+
+    val subtitles: List<EmbeddedSubtitle> = nameSubtitles()
+
     private val parts = planParts()
     private val frameDuration = videoTrack.defaultDurationUs.takeIf { it > 0 }?.let { it * 9 / 100 } ?: 3_750L
     private val writers: Map<String, SegmentWriter>
@@ -75,7 +84,8 @@ class HlsConverter(
                 copiedAudio != null -> "copied"
                 audio != null -> "converted"
                 else -> "dropped"
-            } + ", ${parts.size} segments"
+            } + ", ${parts.size} segments, ${textTracks.size} subtitles of " +
+            "${file.tracks.count { it.type == 17 }}"
         cacheDir.deleteRecursively()
         cacheDir.mkdirs()
     }
@@ -86,10 +96,84 @@ class HlsConverter(
     fun masterPlaylist(format: String): String = buildString {
         append("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n")
         val seconds = (parts.last().endUs / 1_000_000).coerceAtLeast(1)
+        subtitles.forEachIndexed { index, track ->
+            appendSubtitle(track.name, track.language, track.isForced, "text-$index-$format.m3u8")
+        }
+        // Read only once such a track is chosen, so they can be filled while the film plays.
+        repeat(EXTERNAL_SLOTS) { appendSubtitle(externalName(it), null, false, "text-e$it-$format.m3u8") }
         append("#EXT-X-STREAM-INF:BANDWIDTH=${(source.length * 8 / seconds).coerceIn(1_000_000, 200_000_000)}")
         append(",CODECS=\"").append(listOfNotNull(video.codecs, audio?.codecs).joinToString(",")).append('"')
         if (video.width > 0) append(",RESOLUTION=${video.width}x${video.height}")
+        append(",SUBTITLES=\"text\"")
         append('\n').append("$format.m3u8\n")
+    }
+
+    private fun StringBuilder.appendSubtitle(name: String, language: String?, forced: Boolean, uri: String) {
+        append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"text\",NAME=\"").append(name).append('"')
+        if (!language.isNullOrBlank()) append(",LANGUAGE=\"").append(language.replace("\"", "")).append('"')
+        append(",DEFAULT=NO,AUTOSELECT=NO,FORCED=").append(if (forced) "YES" else "NO")
+        append(",URI=\"").append(uri).append("\"\n")
+    }
+
+    /** Makes a whole subtitle file selectable by the returned name; null when all places are taken. */
+    fun addExternalSubtitle(webVtt: String): String? = synchronized(external) {
+        val known = external.indexOfFirst { it == webVtt }
+        if (known >= 0) return externalName(known)
+        if (externalCount == EXTERNAL_SLOTS) return null
+        external[externalCount] = webVtt
+        externalName(externalCount++)
+    }
+
+    /** [track] is an index into [subtitles], or `e` and the place of an external file. */
+    fun subtitlePlaylist(track: String, format: String): String = buildString {
+        val whole = track.startsWith("e")
+        val longest = if (whole) parts.last().endUs else parts.maxOf { it.endUs - it.startUs }
+        append("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:${(longest + 999_999) / 1_000_000}\n")
+        append("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n")
+        if (whole) {
+            append(String.format(Locale.ROOT, "#EXTINF:%.6f,\n", (parts.last().endUs - parts.first().startUs) / 1_000_000.0))
+            append("text-$track-0-$format.vtt\n")
+        } else {
+            parts.forEachIndexed { index, part ->
+                append(String.format(Locale.ROOT, "#EXTINF:%.6f,\n", (part.endUs - part.startUs) / 1_000_000.0))
+                append("text-$track-$index-$format.vtt\n")
+            }
+        }
+        append("#EXT-X-ENDLIST\n")
+    }
+
+    /** Cues come out of the same pass as the picture, so this waits for that instead of reading twice. */
+    fun subtitleSegment(track: String, index: Int, format: String): String {
+        val body = if (track.startsWith("e")) {
+            synchronized(external) { track.drop(1).toIntOrNull()?.let(external::getOrNull) }.orEmpty()
+                .replaceFirst(VTT_HEADER, "")
+        } else {
+            val number = track.toIntOrNull() ?: throw UnsupportedMediaException("No such subtitles")
+            val deadline = System.nanoTime() + SUBTITLE_WAIT_NS
+            while (!closed && !texts.containsKey(index) && System.nanoTime() < deadline) Thread.sleep(50)
+            texts[index]?.getOrNull(number).orEmpty()
+        }
+        val offset = if (format == "ts") TsSegmentWriter.START_OFFSET else 0L
+        return "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:$offset,LOCAL:00:00:00.000\n\n$body"
+    }
+
+    private fun nameSubtitles(): List<EmbeddedSubtitle> {
+        val used = HashSet<String>()
+        return textTracks.map { track ->
+            val language = track.language?.takeIf { it != "und" }
+            val spoken = language?.let { Locale.forLanguageTag(it.replace('_', '-')).getDisplayLanguage(Locale.ENGLISH) }
+            val base = listOfNotNull(spoken?.takeIf(String::isNotBlank), track.name?.takeIf { !it.equals(spoken, true) })
+                .joinToString(" ").replace("\"", "'").replace(Regex("""\s+"""), " ").trim().ifEmpty { "Subtitles" }
+            var name = base
+            var number = 2
+            while (!used.add(name)) name = "$base ${number++}"
+            EmbeddedSubtitle(
+                name = name,
+                language = language,
+                isForced = track.isForced || track.name.orEmpty().contains("forced", ignoreCase = true),
+                isDefault = track.isDefault,
+            )
+        }
     }
 
     fun mediaPlaylist(format: String): String = buildString {
@@ -186,7 +270,7 @@ class HlsConverter(
             transcoder = newTranscoder(audioTrack)
         }
         nextAudioPosition = -1L
-        val iterator = file.frames(reader, part.position, setOfNotNull(videoTrack, audioTrack.takeIf { audio != null }))
+        val iterator = file.frames(reader, part.position, setOfNotNull(videoTrack, audioTrack.takeIf { audio != null }) + textTracks)
         pendingKey = null
         while (iterator.hasNext()) {
             val frame = iterator.next()
@@ -204,6 +288,7 @@ class HlsConverter(
         val iterator = checkNotNull(frames)
         val pictures = ArrayList<VideoSample>()
         val sound = ArrayList<AacFrame>()
+        val cues = List(textTracks.size) { StringBuilder() }
         pendingKey?.let { pictures += it.toSample() }
         pendingKey = null
         var reachedEnd = true
@@ -216,12 +301,20 @@ class HlsConverter(
                     break
                 }
                 pictures += frame.toSample()
+            } else if (frame.track.type == 17) {
+                val text = SubtitleText.fromBlock(frame.track, frame.data)
+                if (text.isNotEmpty()) {
+                    val until = frame.timeUs + (frame.durationUs.takeIf { it > 0 } ?: 3_000_000L)
+                    cues[textTracks.indexOf(frame.track)].append(SubtitleText.time(frame.timeUs)).append(" --> ")
+                        .append(SubtitleText.time(until)).append('\n').append(text).append("\n\n")
+                }
             } else {
                 sound += convertAudio(frame)
             }
         }
         if (reachedEnd) transcoder?.finish()?.let { sound += it }
         nextIndex = index + 1
+        texts[index] = cues.map(StringBuilder::toString)
         return MediaSegment(index, pictures, sound)
     }
 
@@ -280,13 +373,19 @@ class HlsConverter(
     private fun newTranscoder(track: MatroskaTrack): AudioTranscoder? =
         transcoderFor(AudioTrackInfo(track.codecId, track.codecPrivate, track.sampleRate, track.channels))
 
-    private companion object {
-        const val TARGET_US = 4_000_000L
-        const val TOLERANCE_US = 600L
-        const val KEPT_BEHIND = 3
+    companion object {
+        private const val MAX_SUBTITLES = 40
+        private const val EXTERNAL_SLOTS = 4
+        private const val SUBTITLE_WAIT_NS = 20_000_000_000L
+        private val VTT_HEADER = Regex("""^WEBVTT[^\n]*\n""")
+        private fun externalName(slot: Int) = "Addon ${slot + 1}"
+
+        private const val TARGET_US = 4_000_000L
+        private const val TOLERANCE_US = 600L
+        private const val KEPT_BEHIND = 3
         /** About half a minute, to ride out a slow moment of a download. */
-        const val LOOKAHEAD = 7
-        val BIBLIOGRAPHIC = mapOf(
+        private const val LOOKAHEAD = 7
+        private val BIBLIOGRAPHIC = mapOf(
             "ger" to "deu", "fre" to "fra", "chi" to "zho", "dut" to "nld", "gre" to "ell", "cze" to "ces",
             "per" to "fas", "rum" to "ron", "slo" to "slk", "alb" to "sqi", "arm" to "hye", "baq" to "eus",
             "bur" to "mya", "geo" to "kat", "ice" to "isl", "mac" to "mkd", "may" to "msa", "tib" to "bod", "wel" to "cym",

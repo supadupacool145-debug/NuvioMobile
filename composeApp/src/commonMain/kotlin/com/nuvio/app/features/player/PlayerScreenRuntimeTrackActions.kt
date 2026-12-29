@@ -1,5 +1,7 @@
 package com.nuvio.app.features.player
 
+import com.nuvio.app.features.player.cast.PlatformCast
+
 internal val PlayerScreenRuntime.subtitleStyle: SubtitleStyleState
     get() = playerSettingsUiState.subtitleStyle
 
@@ -205,9 +207,13 @@ private fun PlayerScreenRuntime.tryAutoSelectPreferredSubtitleFromAvailableTrack
 ) {
     if (isUserExplicitSubtitleSelection) return
 
-    val preferredSubtitleLanguage = normalizeLanguageCode(
-        playerSettingsUiState.preferredSubtitleLanguage,
-    )
+    // On a TV, subtitles are on unless the viewer turns them off: English, else the phone's language.
+    val subtitlesByDefault = PlatformCast.connection.value.connected &&
+        (normalizeLanguageCode(playerSettingsUiState.preferredSubtitleLanguage) ?: SubtitleLanguageOption.NONE) ==
+        SubtitleLanguageOption.NONE
+    val subtitleLanguageSetting =
+        if (subtitlesByDefault) SubtitleLanguageOption.DEVICE else playerSettingsUiState.preferredSubtitleLanguage
+    val preferredSubtitleLanguage = normalizeLanguageCode(subtitleLanguageSetting)
     val preferredSubtitleTargets = if (
         preferredSubtitleLanguage == SubtitleLanguageOption.NONE ||
         preferredSubtitleLanguage == SubtitleLanguageOption.FORCED
@@ -215,10 +221,10 @@ private fun PlayerScreenRuntime.tryAutoSelectPreferredSubtitleFromAvailableTrack
         emptyList()
     } else {
         resolvePreferredSubtitleLanguageTargets(
-            preferredSubtitleLanguage = playerSettingsUiState.preferredSubtitleLanguage,
+            preferredSubtitleLanguage = subtitleLanguageSetting,
             secondaryPreferredSubtitleLanguage = playerSettingsUiState.secondaryPreferredSubtitleLanguage,
             deviceLanguages = DeviceLanguagePreferences.preferredLanguageCodes(),
-        )
+        ).let { targets -> if (subtitlesByDefault) (listOf("en") + targets).distinct() else targets }
     }
     if (preferredSubtitleSelectionApplied) {
         // Addon subtitles can arrive after the first pass settled on a lower-ranked language or on none;

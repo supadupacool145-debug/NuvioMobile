@@ -1,6 +1,7 @@
 package com.nuvio.app.features.player.cast
 
 import android.content.Context
+import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -21,12 +22,14 @@ import com.google.android.gms.cast.MediaMetadata
 import com.google.android.gms.cast.MediaSeekOptions
 import com.google.android.gms.cast.MediaStatus
 import com.google.android.gms.cast.MediaTrack
+import com.google.android.gms.cast.TextTrackStyle
 import com.google.android.gms.cast.framework.CastContext
 import com.google.android.gms.cast.framework.CastSession
 import com.google.android.gms.cast.framework.SessionManagerListener
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
 import com.google.android.gms.common.images.WebImage
 import com.nuvio.app.features.player.PlayerPlaybackSnapshot
+import com.nuvio.app.features.player.SubtitleTrack
 import com.nuvio.app.features.player.cast.convert.HlsConverter
 import com.nuvio.app.features.player.cast.convert.MatroskaFile
 import java.io.File
@@ -98,6 +101,11 @@ internal object CastSessionManager {
     private var loadSettled = false
     private var usesRelay = false
     private var loadedPositionMs = 0L
+
+    // Subtitles: an external file goes before a track of the film. -1 is none.
+    private var embeddedIndex = -1
+    private var externalName: String? = null
+    private var appliedSubtitle: String? = null
     private var lastPositionMs = 0L
 
     private val mutableReconnecting = MutableStateFlow(false)
@@ -133,6 +141,7 @@ internal object CastSessionManager {
         subtitleUrl = subtitle
         attempt = 0
         details = ""
+        embeddedIndex = -1
         dropDeliveries()
         lastPositionMs = next.startPositionMs
         load(next.startPositionMs, playWhenReady)
@@ -142,8 +151,60 @@ internal object CastSessionManager {
         if (url == subtitleUrl || request == null) return
         subtitleUrl = url
         val remote = client ?: return
+        val converter = playingConverter()
+        if (converter != null) {
+            // The running stream has places for these, so there is nothing to load again.
+            scope.launch {
+                val name = url?.let { withContext(Dispatchers.IO) { fetchWebVtt(it) } }?.let(converter::addExternalSubtitle)
+                if (subtitleUrl != url || playingConverter() !== converter) return@launch
+                externalName = name
+                applySubtitle()
+            }
+            return
+        }
         load(remote.approximateStreamPosition.takeIf { it > 0L } ?: lastPositionMs, !remote.isPaused)
     }
+
+    /** The text subtitles inside the film. */
+    fun subtitleTracks(): List<SubtitleTrack> = playingConverter()?.subtitles.orEmpty().mapIndexed { index, track ->
+        SubtitleTrack(
+            index = index,
+            id = "cast-$index",
+            label = track.name,
+            language = track.language,
+            isSelected = externalName == null && index == embeddedIndex,
+            isForced = track.isForced,
+        )
+    }
+
+    fun selectSubtitleTrack(index: Int) {
+        if (playingConverter() == null) return
+        embeddedIndex = index
+        applySubtitle()
+    }
+
+    private fun playingConverter(): HlsConverter? =
+        (deliveries.getOrNull(attempt) as? Delivery.Converted)?.converter?.takeIf { loadSettled }
+
+    /** Turns on the wanted track on the TV. Called again on every status until the TV knows its tracks. */
+    private fun applySubtitle() {
+        val converter = playingConverter() ?: return
+        val wanted = externalName ?: converter.subtitles.getOrNull(embeddedIndex)?.name
+        if (wanted == appliedSubtitle) return
+        val remote = client ?: return
+        val tracks = remote.mediaInfo?.mediaTracks.orEmpty()
+        val texts = tracks.filter { it.type == MediaTrack.TYPE_TEXT }
+        val others = remote.mediaStatus?.activeTrackIds.orEmptyIds().filter { id -> texts.none { it.id == id } }
+        val target = wanted?.let { name ->
+            val position = converter.subtitles.indexOfFirst { it.name == name }
+            texts.firstOrNull { it.name == name } ?: texts.getOrNull(position).takeIf { position >= 0 } ?: return
+        }
+        appliedSubtitle = wanted
+        Log.i(TAG, "Subtitles: $wanted, track ${target?.id} of ${texts.size}")
+        remote.setActiveMediaTracks((others + listOfNotNull(target?.id)).toLongArray())
+    }
+
+    private fun LongArray?.orEmptyIds(): List<Long> = this?.toList().orEmpty()
 
     fun resume() { client?.play() }
 
@@ -202,6 +263,8 @@ internal object CastSessionManager {
         mutableFailed.value = false
         loadSettled = false
         loadedPositionMs = positionMs
+        externalName = null
+        appliedSubtitle = null
         loadJob?.cancel()
         loadJob = scope.launch {
             mutablePreparing.value = true
@@ -233,6 +296,7 @@ internal object CastSessionManager {
                         Log.w(TAG, "Conversion failed", error)
                         return@launch onRejected(positionMs, playWhenReady, "conversion: ${error.message}")
                     }
+                    externalName = vtt?.let(delivery.converter::addExternalSubtitle)
                     server!!.addConverted(delivery.converter, delivery.format)
                 }
             }
@@ -247,6 +311,7 @@ internal object CastSessionManager {
                 .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
                 .setContentType(contentType)
                 .setMetadata(metadata)
+                .setTextTrackStyle(subtitleStyle())
             if (delivery is Delivery.Converted) {
                 val fragmented = delivery.format == "m4s"
                 media.setHlsSegmentFormat(if (fragmented) HlsSegmentFormat.FMP4 else HlsSegmentFormat.TS)
@@ -255,7 +320,7 @@ internal object CastSessionManager {
             val load = MediaLoadRequestData.Builder()
                 .setAutoplay(playWhenReady)
                 .setCurrentTime(positionMs.coerceAtLeast(0L))
-            if (vtt != null && server != null) {
+            if (vtt != null && server != null && delivery !is Delivery.Converted) {
                 media.setMediaTracks(
                     listOf(
                         MediaTrack.Builder(SubtitleTrackId, MediaTrack.TYPE_TEXT)
@@ -274,7 +339,10 @@ internal object CastSessionManager {
             remote.load(load.setMediaInfo(media.build()).build()).setResultCallback { result ->
                 if (request !== current || attempt != currentAttempt || subtitleUrl != subtitle) return@setResultCallback
                 when {
-                    result.status.isSuccess -> loadSettled = true
+                    result.status.isSuccess -> {
+                        loadSettled = true
+                        applySubtitle()
+                    }
                     // Replaced by a newer load.
                     result.status.isCanceled || result.status.statusCode == ReplacedStatus -> Unit
                     else -> onRejected(positionMs, playWhenReady, "status ${result.status.statusCode}")
@@ -463,6 +531,7 @@ internal object CastSessionManager {
     private object MediaCallback : RemoteMediaClient.Callback() {
         override fun onStatusUpdated() {
             val status = client?.mediaStatus ?: return
+            if (loadSettled) applySubtitle()
             if (!loadSettled || mutableFailed.value || status.playerState != MediaStatus.PLAYER_STATE_IDLE) return
             when (status.idleReason) {
                 // A stream can load and then fail as soon as the TV tries to decode it.
@@ -543,6 +612,14 @@ internal object CastSessionManager {
             wake.acquire(6 * 60 * 60 * 1_000L)
             wifi.acquire()
         }.onFailure { Log.w(TAG, "Could not keep the phone awake", it) }
+    }
+
+    /** White with a dark edge, readable on any picture without a box behind it. */
+    private fun subtitleStyle() = TextTrackStyle().apply {
+        foregroundColor = Color.WHITE
+        backgroundColor = Color.TRANSPARENT
+        edgeType = TextTrackStyle.EDGE_TYPE_OUTLINE
+        edgeColor = Color.BLACK
     }
 
     private fun fetchWebVtt(url: String): String? = runCatching {

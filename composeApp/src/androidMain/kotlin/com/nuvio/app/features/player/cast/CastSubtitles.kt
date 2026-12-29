@@ -1,5 +1,6 @@
 package com.nuvio.app.features.player.cast
 
+import com.nuvio.app.features.player.cast.convert.SubtitleText
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -13,9 +14,9 @@ internal fun subtitlesToWebVtt(bytes: ByteArray): String {
     return when {
         text.trimStart().startsWith("WEBVTT") -> text.trimStart()
         text.contains("[Events]") -> assToWebVtt(text)
-        else -> "WEBVTT\n\n" + SrtTiming.replace(text) { match ->
-            val g = match.groupValues
-            "${vttTime(g[1], g[2], g[3], g[4])} --> ${vttTime(g[5], g[6], g[7], g[8])}"
+        else -> "WEBVTT\n\n" + text.lines().joinToString("\n") { line ->
+            val g = SrtTiming.find(line)?.groupValues
+            if (g == null) SubtitleText.clean(line) else "${vttTime(g[1], g[2], g[3], g[4])} --> ${vttTime(g[5], g[6], g[7], g[8])}"
         }.trim() + "\n"
     }
 }

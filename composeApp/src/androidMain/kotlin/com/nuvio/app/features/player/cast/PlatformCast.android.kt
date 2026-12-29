@@ -138,14 +138,14 @@ private class CastPlayerController : PlayerEngineController {
     override fun retry() = CastSessionManager.resume()
     override fun setPlaybackSpeed(speed: Float) = CastSessionManager.setSpeed(speed)
 
-    // Cast receivers do not expose the tracks inside a file. Addon subtitles reach the TV through
+    // The converter picks the sound track, best language first. Addon subtitles reach the TV through
     // the subtitleUrl of CastPlayerSurface.
     override fun getAudioTracks(): List<AudioTrack> = emptyList()
-    override fun getSubtitleTracks(): List<SubtitleTrack> = emptyList()
+    override fun getSubtitleTracks(): List<SubtitleTrack> = CastSessionManager.subtitleTracks()
     override fun applyAudioLanguagePreferences(languages: List<String>) = Unit
     override fun selectAudioTrack(index: Int) = Unit
-    override fun selectSubtitleTrack(index: Int) = Unit
+    override fun selectSubtitleTrack(index: Int) = CastSessionManager.selectSubtitleTrack(index)
     override fun setSubtitleUri(url: String) = Unit
     override fun clearExternalSubtitle() = Unit
-    override fun clearExternalSubtitleAndSelect(trackIndex: Int) = Unit
+    override fun clearExternalSubtitleAndSelect(trackIndex: Int) = CastSessionManager.selectSubtitleTrack(trackIndex)
 }

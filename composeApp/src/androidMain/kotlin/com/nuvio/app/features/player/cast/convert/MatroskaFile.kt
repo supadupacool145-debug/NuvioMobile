@@ -13,6 +13,7 @@ internal class MatroskaTrack(
     val codecPrivate: ByteArray,
     val defaultDurationUs: Long,
     val isDefault: Boolean,
+    val isForced: Boolean,
     val language: String?,
     val name: String?,
     val width: Int,
@@ -36,6 +37,8 @@ internal class MediaFrame(
     val data: ByteArray,
     /** False for a frame that shares its block, and so its stored time, with the one before it. */
     val hasOwnTime: Boolean = true,
+    /** 0 when the file does not say. */
+    val durationUs: Long = 0L,
 )
 
 /** The parts of a Matroska or WebM file needed to repackage it: tracks, index, and frames in file order. */
@@ -74,11 +77,20 @@ internal class MatroskaFile private constructor(
                             break
                         } ?: continue
                         if (id == ID_SIMPLE_BLOCK) {
-                            yieldAll(parseBlock(payload, null, clusterTime, byNumber))
+                            yieldAll(parseBlock(payload, null, 0L, clusterTime, byNumber))
                         } else {
                             val children = payload.elements()
                             val block = children.firstOrNull { it.id == ID_BLOCK }?.data ?: continue
-                            yieldAll(parseBlock(block, children.none { it.id == ID_REFERENCE_BLOCK }, clusterTime, byNumber))
+                            val duration = children.firstOrNull { it.id == ID_BLOCK_DURATION }?.data?.toUnsigned() ?: 0L
+                            yieldAll(
+                                parseBlock(
+                                    block,
+                                    children.none { it.id == ID_REFERENCE_BLOCK },
+                                    duration * timestampScale / 1_000,
+                                    clusterTime,
+                                    byNumber,
+                                ),
+                            )
                         }
                     }
                     else -> {
@@ -105,6 +117,7 @@ internal class MatroskaFile private constructor(
     private fun parseBlock(
         block: ByteArray,
         groupIsKey: Boolean?,
+        durationUs: Long,
         clusterTime: Long,
         tracks: Map<Long, MatroskaTrack>,
     ): List<MediaFrame> {
@@ -148,6 +161,7 @@ internal class MatroskaFile private constructor(
                 isKey = isKey,
                 data = restore(track, cursor.take(size)),
                 hasOwnTime = index == 0,
+                durationUs = durationUs,
             )
         }
     }
@@ -171,6 +185,7 @@ internal class MatroskaFile private constructor(
         private const val ID_BLOCK_GROUP = 0xA0L
         private const val ID_BLOCK = 0xA1L
         private const val ID_REFERENCE_BLOCK = 0xFBL
+        private const val ID_BLOCK_DURATION = 0x9BL
         private const val MAX_BLOCK_BYTES = 64L * 1024 * 1024
         private const val MAX_HEADER_BYTES = 32L * 1024 * 1024
 
@@ -272,6 +287,7 @@ internal class MatroskaFile private constructor(
                 codecPrivate = field(0x63A2L) ?: ByteArray(0),
                 defaultDurationUs = (field(0x23E383L)?.toUnsigned() ?: 0L) / 1_000,
                 isDefault = (field(0x88L)?.toUnsigned() ?: 1L) != 0L,
+                isForced = (field(0x55AAL)?.toUnsigned() ?: 0L) != 0L,
                 language = (field(0x22B59DL) ?: field(0x22B59CL))?.toText() ?: "eng",
                 name = field(0x536EL)?.toText(),
                 width = video.firstOrNull { it.id == 0xB0L }?.data?.toUnsigned()?.toInt() ?: 0,

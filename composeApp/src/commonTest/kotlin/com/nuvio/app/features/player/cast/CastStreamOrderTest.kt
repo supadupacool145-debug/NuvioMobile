@@ -3,8 +3,10 @@ package com.nuvio.app.features.player.cast
 import com.nuvio.app.features.streams.StreamItem
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class CastStreamOrderTest {
     private fun stream(text: String) = StreamItem(name = "Torrentio", description = text, addonName = "Torrentio", addonId = "t")
@@ -34,6 +36,21 @@ class CastStreamOrderTest {
         assertNotNull(castSuitability(stream("Film.2160p.DV.HDR10.HEVC")))
         // Letters inside other words mean nothing.
         assertNotNull(castSuitability(stream("Dvina.2020.1080p.WEB")))
+    }
+
+    @Test
+    fun subtitlesGoFirst() {
+        val names = listOf(
+            "Show.S01E02.1080p.WEBRip.x264-A 👤 500 💾 1 GB",
+            "Show.S01E02.1080p.WEB-DL.H264.ESub-B 👤 40 💾 1 GB",
+            "Show.S01E02.1080p.WEB.x265.Multi-Subs-C 👤 90 💾 1 GB",
+            "Show.S01E02.1080p.WEB.AV1.MSubs-D 👤 90 💾 1 GB",
+        )
+        assertEquals(listOf(names[1], names[2], names[0]), names.map(::stream).orderedForCast().map { it.description })
+        listOf("Film.1080p.[Subbed]", "Film English Subs 1080p", "Film.1080p.MultiSub", "Film + Subtitles", "Film.EngSub.720p", "Film.Eng.Subs.Ita.Subs")
+            .forEach { assertTrue(mentionsSubtitles(stream(it)), it) }
+        listOf("Suburbia.1080p", "The.Substance.2024.1080p", "Film.NoSubs.1080p", "Submarine.2010", "Film.KORSUB.1080p", "Film.1080p.ITA.SUBS", "Film.VOSTFR.1080p")
+            .forEach { assertFalse(mentionsSubtitles(stream(it)), it) }
     }
 
     @Test

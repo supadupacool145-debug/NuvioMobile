@@ -16,16 +16,36 @@ private val NeverPlays = word("""av1|xvid|divx|vc-?1|mpeg-?2|vvc|h[ .]?266|avi|w
 private val DolbyVision = word("""dv|dovi|dolby[ .]?vision""")
 private val Hdr = word("""hdr|hdr10|hdr10p|hlg""")
 private val Remux = word("""remux""")
+private val Subtitles = word("""(?:multi|e|m|eng|english|soft|dual|full)?[ .+_-]?subs?|subbed|(?:multi[ .-]?)?subtitles?|subtitled|srt""")
+private val NoSubtitles = word("""no[ .-]?subs?|raw|without[ .]subs?""")
+private val EnglishSubtitles = word("""(?:multi|e|eng|english)[ .+_-]?(?:subs?|subtitles?)""")
+private val ForeignSubtitles = word(
+    """(?:ita|italian|spa|spanish|esp|lat|fre|fra|french|ger|german|deu|por|pt-?br|portuguese|rus|russian|kor|korean|""" +
+        """chi|chs|cht|chinese|jpn|japanese|ara|arabic|hin|hindi|tur|turkish|pol|polish|dut|nl|dutch|nordic|swe|dan|nor|fin|""" +
+        """vie|thai|ind|indo|gre|greek|heb|hun|rom|ukr|cze|tam|tamil|tel|telugu)[ .+_-]?(?:subs?|subbed|subtitles?)|vostfr|legendado""",
+)
+private val WebDownload = word("""web-?dl|nf|amzn|dsnp|hmax|atvp""")
 private val Seeders = Regex("""(?:👤|seeders?:?)\s*(\d+)""")
 private val SizeGb = Regex("""(\d+(?:[.,]\d+)?)\s*gi?b(?![a-z])""")
 
+/** Whether the release says that it comes with English subtitles. Many have them without saying so. */
+internal fun mentionsSubtitles(stream: StreamItem): Boolean {
+    if (stream.externalSubtitles.any { it.language.lowercase().startsWith("en") }) return true
+    val text = stream.searchText()
+    if (EnglishSubtitles.containsMatchIn(text)) return true
+    if (ForeignSubtitles.containsMatchIn(text)) return false
+    return Subtitles.containsMatchIn(text) && !NoSubtitles.containsMatchIn(text)
+}
+
+private fun StreamItem.searchText(): String =
+    listOfNotNull(name, title, description, behaviorHints.filename).joinToString(" ").lowercase()
+
 /**
  * How likely a Cast device plays [stream] well, judged by its release name; null when it will not.
- * H.264 in 1080p comes first. HEVC and 4K depend on the TV, so they follow.
+ * Subtitles come first, then H.264 in 1080p. HEVC and 4K depend on the TV, so they follow.
  */
 internal fun castSuitability(stream: StreamItem): Int? {
-    val text = listOfNotNull(stream.name, stream.title, stream.description, stream.behaviorHints.filename)
-        .joinToString(" ").lowercase()
+    val text = stream.searchText()
     val h264 = H264.containsMatchIn(text)
     val hevc = Hevc.containsMatchIn(text)
     if (!h264 && NeverPlays.containsMatchIn(text)) return null
@@ -44,7 +64,14 @@ internal fun castSuitability(stream: StreamItem): Int? {
         "720p" in text -> 12
         else -> 0
     }
-    if (word("mp4").containsMatchIn(text)) score += 6
+    val isMp4 = word("mp4").containsMatchIn(text)
+    if (mentionsSubtitles(stream)) {
+        // Subtitles inside an MP4 do not reach the TV.
+        score += if (isMp4) 5 else 60
+    } else if (WebDownload.containsMatchIn(text) && !isMp4) {
+        // Files from streaming services usually carry text subtitles even when the name is silent.
+        score += 15
+    }
     if (Remux.containsMatchIn(text)) score -= 25
     val size = SizeGb.findAll(text).mapNotNull { it.groupValues[1].replace(',', '.').toDoubleOrNull() }.maxOrNull()
     if (size != null && size > 15) score -= 15

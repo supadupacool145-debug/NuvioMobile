@@ -428,9 +428,8 @@ private val PlayerScreenRuntime.activeAddonLogo: String?
         addon.manifest?.takeIf { addon.streamAddonInstanceId(it.id) == activeProviderAddonId }?.logoUrl
     }
 
-/** The addon subtitle picked in the player; the TV cannot read the ones inside the file. */
-private fun PlayerScreenRuntime.castSubtitleUrl(): String? =
-    selectedAddonSubtitleId?.let { id -> addonSubtitles.firstOrNull { it.id == id }?.url }
+/** The addon subtitle picked in the player. */
+private fun PlayerScreenRuntime.castSubtitleUrl(): String? = selectedAddonSubtitle?.url
 
 private fun PlayerScreenRuntime.currentInitialPositionRequestKey(): String? {
     val positionMs = activeInitialPositionMs.takeIf { it > 0L }

@@ -332,12 +332,12 @@ internal class TsSegmentWriter(
         return crc
     }
 
-    private companion object {
-        const val PMT_PID = 0x1000
-        const val VIDEO_PID = 0x100
-        const val AUDIO_PID = 0x101
+    companion object {
+        private const val PMT_PID = 0x1000
+        private const val VIDEO_PID = 0x100
+        private const val AUDIO_PID = 0x101
         /** Leaves room for decoding times before the first picture. */
         const val START_OFFSET = 126_000L
-        const val CLOCK_LEAD = 45_000L
+        private const val CLOCK_LEAD = 45_000L
     }
 }

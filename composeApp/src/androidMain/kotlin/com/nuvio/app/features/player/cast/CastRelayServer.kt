@@ -119,6 +119,14 @@ internal class CastRelayServer(private val address: InetAddress) {
             when {
                 name.startsWith("master-") -> PLAYLIST_TYPE to
                     converter.masterPlaylist(name.removePrefix("master-").removeSuffix(".m3u8")).toByteArray()
+                name.startsWith("text-") -> {
+                    val fields = name.substringBeforeLast('.').split('-')
+                    if (format == "m3u8") {
+                        PLAYLIST_TYPE to converter.subtitlePlaylist(fields[1], fields[2]).toByteArray()
+                    } else {
+                        "text/vtt; charset=utf-8" to converter.subtitleSegment(fields[1], fields[2].toInt(), fields[3]).toByteArray()
+                    }
+                }
                 format == "m3u8" -> PLAYLIST_TYPE to converter.mediaPlaylist(name.removeSuffix(".m3u8")).toByteArray()
                 name == "init.mp4" -> "video/mp4" to converter.initSegment()
                 else -> {
