@@ -1,6 +1,7 @@
 package com.nuvio.app
 
 import android.content.Intent
+import android.util.Log
 import android.view.ContextThemeWrapper
 import android.view.ViewGroup
 import androidx.appcompat.app.AppCompatActivity
@@ -9,6 +10,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.android.gms.cast.framework.CastButtonFactory
 import com.google.android.gms.cast.framework.CastContext
+import com.google.android.gms.cast.framework.CastReasonCodes
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -26,7 +28,13 @@ class CastButtonTest {
         ) as AppCompatActivity
         Thread.sleep(5_000)
         instrumentation.runOnMainSync {
-            assertNotNull(CastContext.getSharedInstance(app))
+            val cast = CastContext.getSharedInstance(app)
+            assertNotNull(cast)
+            // The numbers people read off the screen, and what the SDK says they mean.
+            listOf(7, 15, 2005, 2016, 2055, 2152).forEach {
+                Log.i("NuvioCast", "code $it is reason ${cast.getCastReasonCodeForCastStatusCode(it)}")
+            }
+            CastReasonCodes::class.java.fields.forEach { Log.i("NuvioCast", "reason ${it.get(null)} is ${it.name}") }
             val themed = ContextThemeWrapper(activity, androidx.appcompat.R.style.Theme_AppCompat_NoActionBar)
             val button = MediaRouteButton(themed)
             CastButtonFactory.setUpMediaRouteButton(app, button)

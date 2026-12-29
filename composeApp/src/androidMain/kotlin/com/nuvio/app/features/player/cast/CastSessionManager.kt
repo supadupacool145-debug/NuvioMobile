@@ -114,7 +114,16 @@ internal object CastSessionManager {
     private var routeId: String? = null
     private var seekJob: Job? = null
     private var pendingSeekMs: Long? = null
-    private var playAfterSeek = false
+    /** A jump was sent and the TV has not started again yet. */
+    private var settling = false
+    private val intent = CastPlayIntent()
+    private var playerOpen = false
+    private var lastDurationMs = 0L
+    private var loadedUrl: String? = null
+
+    private val mutableSleeping = MutableStateFlow(false)
+    /** The TV closed the film, usually during a pause. Pressing play calls it back. */
+    val sleeping: StateFlow<Boolean> = mutableSleeping.asStateFlow()
     /** The current way of offering the film has played, so a later error is not about its format. */
     private var hasPlayed = false
     private val recentDrops = ArrayDeque<Long>()
@@ -137,6 +146,7 @@ internal object CastSessionManager {
     }
 
     fun play(next: CastRequest, subtitle: String?, playWhenReady: Boolean) {
+        playerOpen = true
         val sameStream = request?.let { it.sourceUrl == next.sourceUrl && it.headers == next.headers } == true
         val stillLoaded = client?.mediaStatus?.let { it.playerState != MediaStatus.PLAYER_STATE_IDLE } == true
         // Reopening the player on what the TV already plays takes control of it again.
@@ -149,6 +159,13 @@ internal object CastSessionManager {
         embeddedIndex = -1
         dropDeliveries()
         lastPositionMs = next.startPositionMs
+        lastDurationMs = 0L
+        loadedUrl = null
+        intent.set(playWhenReady)
+        if (mutableSleeping.value) {
+            if (playWhenReady) wake()
+            return
+        }
         load(next.startPositionMs, playWhenReady)
     }
 
@@ -167,7 +184,7 @@ internal object CastSessionManager {
             }
             return
         }
-        load(remote.approximateStreamPosition.takeIf { it > 0L } ?: lastPositionMs, !remote.isPaused)
+        load(remote.approximateStreamPosition.takeIf { it > 0L } ?: lastPositionMs, intent.wantsPlaying)
     }
 
     /** The text subtitles inside the film. */
@@ -212,27 +229,48 @@ internal object CastSessionManager {
     private fun LongArray?.orEmptyIds(): List<Long> = this?.toList().orEmpty()
 
     fun resume() {
+        intent.set(true)
+        if (mutableSleeping.value) return wake()
         // During a jump the TV starts by itself once the new place is ready.
-        if (pendingSeekMs != null) playAfterSeek = true else client?.play()
+        if (pendingSeekMs != null) return
+        val remote = client ?: return
+        if (hasLetGo(remote)) {
+            load(lastPositionMs, true)
+        } else {
+            remote.play()
+        }
     }
 
+    /** The TV closed the film, for example during a pause or at its end, but kept the connection. */
+    private fun hasLetGo(remote: RemoteMediaClient): Boolean = loadSettled && !mutableFailed.value &&
+        remote.mediaStatus.let { it == null || it.playerState == MediaStatus.PLAYER_STATE_IDLE }
+
     fun pause() {
-        playAfterSeek = false
+        intent.set(false)
         client?.pause()
     }
 
     fun seekTo(positionMs: Long) {
-        val remote = client ?: return
         val target = positionMs.coerceAtLeast(0L)
+        if (mutableSleeping.value || mutableReconnecting.value) {
+            lastPositionMs = target
+            return
+        }
+        val remote = client ?: return
+        if (hasLetGo(remote)) {
+            lastPositionMs = target
+            return
+        }
         val delivery = (deliveries.getOrNull(attempt) as? Delivery.Converted)?.takeIf { loadSettled }
         if (delivery == null) {
             remote.seek(MediaSeekOptions.Builder().setPosition(target).build())
             return
         }
-        if (pendingSeekMs == null) playAfterSeek = remote.isPlaying || remote.isBuffering
         pendingSeekMs = target
         lastPositionMs = target
         seekJob?.cancel()
+        mutablePreparing.value = false
+        settling = true
         seekJob = scope.launch {
             // Several quick skips become one jump.
             delay(400)
@@ -252,11 +290,21 @@ internal object CastSessionManager {
                 }
                 mutablePreparing.value = false
             }
-            val state = if (playAfterSeek) MediaSeekOptions.RESUME_STATE_PLAY else MediaSeekOptions.RESUME_STATE_PAUSE
+            val state = if (intent.wantsPlaying) MediaSeekOptions.RESUME_STATE_PLAY else MediaSeekOptions.RESUME_STATE_PAUSE
             remote.seek(MediaSeekOptions.Builder().setPosition(target).setResumeState(state).build())
             // Until the TV reports the new place, the old one would flash up.
             delay(1_500)
             pendingSeekMs = null
+            // It was paused for the jump, and some TVs need telling twice to go on.
+            repeat(10) {
+                if (!intent.wantsPlaying || remote.isPlaying) {
+                    settling = false
+                    return@launch
+                }
+                if (remote.isPaused) remote.play()
+                delay(1_500)
+            }
+            settling = false
         }
     }
 
@@ -264,9 +312,11 @@ internal object CastSessionManager {
         seekJob?.cancel()
         seekJob = null
         pendingSeekMs = null
+        settling = false
     }
 
     fun seekBy(offsetMs: Long) {
+        if (mutableSleeping.value || mutableReconnecting.value) return seekTo(lastPositionMs + offsetMs)
         val remote = client ?: return
         val end = remote.streamDuration.takeIf { it > 0L } ?: Long.MAX_VALUE
         seekTo(((pendingSeekMs ?: remote.approximateStreamPosition) + offsetMs).coerceIn(0L, end))
@@ -276,7 +326,9 @@ internal object CastSessionManager {
 
     /** Ends playback that cannot outlive the player screen, because the phone itself was the source. */
     fun onPlayerClosed() {
+        playerOpen = false
         cancelSeek()
+        if (mutableSleeping.value) return onDisconnected()
         if (!isPhoneOnlySource(request?.sourceUrl)) return
         loadJob?.cancel()
         client?.stop()
@@ -289,17 +341,27 @@ internal object CastSessionManager {
         val remote = client
         val status = remote?.mediaStatus
         if (mutableFailed.value) return PlayerPlaybackSnapshot(isLoading = false)
-        if (remote == null || status == null || !loadSettled) {
-            return PlayerPlaybackSnapshot(positionMs = lastPositionMs)
+        val stopped = PlayerPlaybackSnapshot(
+            isLoading = false,
+            durationMs = lastDurationMs,
+            positionMs = lastPositionMs,
+            bufferedPositionMs = lastPositionMs,
+        )
+        if (mutableSleeping.value) return stopped
+        if (remote == null || !loadSettled) {
+            return PlayerPlaybackSnapshot(positionMs = lastPositionMs, durationMs = lastDurationMs)
         }
-        val idle = status.playerState == MediaStatus.PLAYER_STATE_IDLE
-        val ended = idle && status.idleReason == MediaStatus.IDLE_REASON_FINISHED
+        val idle = status == null || status.playerState == MediaStatus.PLAYER_STATE_IDLE
+        val ended = idle && status?.idleReason == MediaStatus.IDLE_REASON_FINISHED
+        // An idle TV reports place 0, which would be saved as the progress.
+        if (status == null || (idle && !ended)) return stopped
         val duration = remote.streamDuration.coerceAtLeast(0L)
+        if (duration > 0L) lastDurationMs = duration
         if (remote.isPlaying && remote.approximateStreamPosition > 0L) hasPlayed = true
         pendingSeekMs?.let { target ->
             return PlayerPlaybackSnapshot(
                 isLoading = true,
-                isPlaying = playAfterSeek,
+                isPlaying = intent.wantsPlaying,
                 durationMs = duration,
                 positionMs = target,
                 bufferedPositionMs = target,
@@ -307,10 +369,11 @@ internal object CastSessionManager {
         }
         val position = if (ended && duration > 0L) duration else remote.approximateStreamPosition.coerceAtLeast(0L)
         if (!idle) lastPositionMs = position
+        val starting = settling && intent.wantsPlaying
         return PlayerPlaybackSnapshot(
-            isLoading = remote.isBuffering || remote.isLoadingNextItem ||
+            isLoading = (starting && !remote.isPlaying) || remote.isBuffering || remote.isLoadingNextItem ||
                 status.playerState == MediaStatus.PLAYER_STATE_LOADING,
-            isPlaying = remote.isPlaying,
+            isPlaying = remote.isPlaying || starting,
             isEnded = ended,
             durationMs = duration,
             positionMs = position,
@@ -324,6 +387,7 @@ internal object CastSessionManager {
         val subtitle = subtitleUrl
         val currentAttempt = attempt
         cancelSeek()
+        intent.set(playWhenReady)
         mutableFailed.value = false
         loadSettled = false
         externalName = null
@@ -357,13 +421,14 @@ internal object CastSessionManager {
                     }
                     ready.exceptionOrNull()?.let { error ->
                         Log.w(TAG, "Conversion failed", error)
-                        return@launch onRejected(positionMs, playWhenReady, "conversion: ${error.message}")
+                        return@launch onRejected(positionMs, "conversion: ${error.message}")
                     }
                     externalName = vtt?.let(delivery.converter::addExternalSubtitle)
                     server!!.addConverted(delivery.converter, delivery.format)
                 }
             }
             val remote = client ?: return@launch
+            loadedUrl = videoUrl
 
             val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
                 putString(MediaMetadata.KEY_TITLE, current.title)
@@ -381,7 +446,7 @@ internal object CastSessionManager {
                 media.setHlsVideoSegmentFormat(if (fragmented) HlsVideoSegmentFormat.FMP4 else HlsVideoSegmentFormat.MPEG2_TS)
             }
             val load = MediaLoadRequestData.Builder()
-                .setAutoplay(playWhenReady)
+                .setAutoplay(intent.wantsPlaying)
                 .setCurrentTime(positionMs.coerceAtLeast(0L))
             if (vtt != null && server != null && delivery !is Delivery.Converted) {
                 media.setMediaTracks(
@@ -408,13 +473,13 @@ internal object CastSessionManager {
                     }
                     // Replaced by a newer load.
                     result.status.isCanceled || result.status.statusCode == ReplacedStatus -> Unit
-                    else -> onRejected(positionMs, playWhenReady, "status ${result.status.statusCode}")
+                    else -> onRejected(positionMs, "status ${result.status.statusCode}")
                 }
             }
         }
     }
 
-    private fun onRejected(positionMs: Long, playWhenReady: Boolean, reason: String) {
+    private fun onRejected(positionMs: Long, reason: String) {
         if (request == null) return
         val name = when (val tried = deliveries.getOrNull(attempt)) {
             is Delivery.Converted -> "converted ${tried.format}"
@@ -427,7 +492,7 @@ internal object CastSessionManager {
             Log.i(TAG, "$name was refused: $reason")
             attempt++
             hasPlayed = false
-            load(positionMs, playWhenReady)
+            load(positionMs, intent.wantsPlaying)
         } else {
             fail(reason)
         }
@@ -492,9 +557,10 @@ internal object CastSessionManager {
         connected.remoteMediaClient?.registerCallback(MediaCallback)
         mutableConnection.value = CastConnection(true, connected.castDevice?.friendlyName)
         routeId = appContext?.let { MediaRouter.getInstance(it).selectedRoute.id }
-        if (reconnectJob != null) {
+        if (reconnectJob != null || mutableSleeping.value) {
             reconnectJob?.cancel()
             reconnectJob = null
+            mutableSleeping.value = false
             continueAfterDrop(connected)
         }
     }
@@ -505,9 +571,14 @@ internal object CastSessionManager {
             if (session !== connected) return
             mutableReconnecting.value = false
             val state = client?.mediaStatus?.playerState ?: MediaStatus.PLAYER_STATE_IDLE
-            if (state == MediaStatus.PLAYER_STATE_IDLE || state == MediaStatus.PLAYER_STATE_UNKNOWN) {
-                load(lastPositionMs, true)
+            // After a long pause the TV may be showing something from another phone.
+            val isOurs = loadedUrl != null && client?.mediaInfo?.contentId == loadedUrl
+            if (state == MediaStatus.PLAYER_STATE_IDLE || state == MediaStatus.PLAYER_STATE_UNKNOWN || !isOurs) {
+                load(lastPositionMs, intent.wantsPlaying)
             } else {
+                usesRelay = deliveries.getOrNull(attempt) !is Delivery.Direct
+                updateLocks()
+                if (intent.wantsPlaying && client?.isPaused == true) client?.play()
                 loadSettled = true
             }
         }
@@ -518,15 +589,38 @@ internal object CastSessionManager {
     private fun onEnded(error: Int) {
         if (reconnectJob != null) return
         if (error == CastStatusCodes.SUCCESS || request == null) return onDisconnected()
-        Log.w(TAG, "The TV dropped out: $error")
-        val isNetwork = error in NetworkErrors
-        // Other reasons include someone choosing another app on the TV, so ask for it back only once.
-        if (!recentDrops.allow(if (isNetwork) 6 else 1)) return giveUp(error)
+        // A jump that was under way is where to go on from.
+        pendingSeekMs?.let { lastPositionMs = it }
+        val next = afterDrop(intent.wantsPlaying, playerOpen) {
+            // Other reasons include someone choosing another app on the TV, so ask for it back only once.
+            recentDrops.allow(if (error in NetworkErrors) 6 else 1)
+        }
+        Log.w(TAG, "The TV dropped out: ${describe(error)}, $next")
+        if (next == AfterDrop.Leave) return giveUp(error)
         session?.remoteMediaClient?.unregisterCallback(MediaCallback)
         session = null
         loadJob?.cancel()
         cancelSeek()
+        loadSettled = false
         mutablePreparing.value = false
+        if (next == AfterDrop.WaitForPlay) {
+            intent.set(false)
+            mutableSleeping.value = true
+            // Nothing to serve until then, so the phone may rest.
+            usesRelay = false
+            updateLocks()
+        } else {
+            callBack(error, firstWaitMs = 3_000)
+        }
+    }
+
+    private fun wake() {
+        mutableSleeping.value = false
+        loadSettled = false
+        callBack(CastStatusCodes.TIMEOUT, firstWaitMs = 500)
+    }
+
+    private fun callBack(error: Int, firstWaitMs: Long) {
         mutableReconnecting.value = true
         reconnectJob = scope.launch(Dispatchers.Main) {
             val context = appContext ?: return@launch giveUp(error)
@@ -537,8 +631,8 @@ internal object CastSessionManager {
             val discovery = object : MediaRouter.Callback() {}
             router.addCallback(selector, discovery, MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY)
             try {
-                repeat(8) {
-                    delay(3_000)
+                repeat(8) { round ->
+                    delay(if (round == 0) firstWaitMs else 3_000)
                     router.routes.firstOrNull { it.id == routeId && it.isEnabled }?.let { route ->
                         Log.i(TAG, "Calling the TV back")
                         router.selectRoute(route)
@@ -554,13 +648,23 @@ internal object CastSessionManager {
 
     private fun giveUp(error: Int) {
         onDisconnected()
-        appContext?.let { Toast.makeText(it, "The TV disconnected (code $error)", Toast.LENGTH_LONG).show() }
+        appContext?.let { Toast.makeText(it, "The TV disconnected (${describe(error)})", Toast.LENGTH_LONG).show() }
+    }
+
+    /** The SDK's own numbers are undocumented; the reason they stand for is not. */
+    private fun describe(error: Int): String {
+        val reason = runCatching {
+            appContext?.let { CastContext.getSharedInstance(it).getCastReasonCodeForCastStatusCode(error) }
+        }.getOrNull()
+        return if (reason == null) "code $error" else "code $error, reason $reason"
     }
 
     /** Playback that worked and then broke, usually on a slow download, goes on from the same place. */
     private fun onPlaybackBroke() {
+        // Whatever went wrong during a pause is put right when play is pressed.
+        if (hasPlayed && !intent.wantsPlaying) return
         if (!hasPlayed || !recentBreaks.allow(8)) {
-            return onRejected(lastPositionMs, true, "playback error")
+            return onRejected(lastPositionMs, "playback error")
         }
         Log.w(TAG, "Playback broke at $lastPositionMs, going on")
         loadSettled = false
@@ -581,6 +685,8 @@ internal object CastSessionManager {
         reconnectJob = null
         cancelSeek()
         mutableReconnecting.value = false
+        mutableSleeping.value = false
+        loadedUrl = null
         session?.remoteMediaClient?.unregisterCallback(MediaCallback)
         session = null
         loadJob?.cancel()
@@ -596,13 +702,21 @@ internal object CastSessionManager {
 
     private object MediaCallback : RemoteMediaClient.Callback() {
         override fun onStatusUpdated() {
-            val status = client?.mediaStatus ?: return
+            val remote = client ?: return
+            val status = remote.mediaStatus ?: return
+            intent.onTvState(
+                isPlaying = status.playerState == MediaStatus.PLAYER_STATE_PLAYING,
+                isPaused = status.playerState == MediaStatus.PLAYER_STATE_PAUSED,
+                busy = !loadSettled || pendingSeekMs != null || settling,
+            )
             if (loadSettled) applySubtitle()
             if (!loadSettled || mutableFailed.value || status.playerState != MediaStatus.PLAYER_STATE_IDLE) return
             when (status.idleReason) {
                 // A stream can load and then fail as soon as the TV tries to decode it.
                 MediaStatus.IDLE_REASON_ERROR -> onPlaybackBroke()
                 MediaStatus.IDLE_REASON_FINISHED -> {
+                    // The TV closes itself some time after the end, and must not be called back for that.
+                    intent.set(false)
                     usesRelay = false
                     updateLocks()
                 }

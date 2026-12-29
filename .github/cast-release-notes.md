@@ -9,6 +9,7 @@ Nuvio for Android phones, with a cast button that plays on a Chromecast or Andro
 - Subtitles on the TV
 - Reconnects by itself if the TV drops out
 - Skipping gets the new spot ready before the TV jumps to it
+- A paused film stays paused; if the TV closes it, pressing play picks up where you were
 
 The phone has to stay on and on the same Wi-Fi as the TV while casting.
 
