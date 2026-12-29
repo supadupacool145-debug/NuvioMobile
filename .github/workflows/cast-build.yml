@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: cast-build
@@ -48,7 +49,39 @@ jobs:
           cache-read-only: false
       - run: touch local.properties
       - name: Build
-        run: ./gradlew :androidApp:assembleFullDebug :androidApp:assembleFullDebugAndroidTest -Pnuvio.cast.splits=true -Pnuvio.android.distribution=full -Pnuvio.ios.distribution=appstore --stacktrace
+        run: ./gradlew :androidApp:assembleFullDebug :androidApp:assembleFullDebugAndroidTest -Pnuvio.cast.splits=true -Pnuvio.cast.versionCode=$((1000 + GITHUB_RUN_NUMBER)) -Pnuvio.android.distribution=full -Pnuvio.ios.distribution=appstore --stacktrace
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: nuvio-cast.apk
+          run-id: 51975543978
+          github-token: ${{ github.token }}
+          skip-decompress: true
+          path: earlier/51975543978
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: nuvio-cast.apk
+          run-id: 52152462991
+          github-token: ${{ github.token }}
+          skip-decompress: true
+          path: earlier/52152462991
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: nuvio-cast.apk
+          run-id: 52228911999
+          github-token: ${{ github.token }}
+          skip-decompress: true
+          path: earlier/52228911999
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: nuvio-cast.apk
+          run-id: 52457803610
+          github-token: ${{ github.token }}
+          skip-decompress: true
+          path: earlier/52457803610
       - name: Check the package
         run: |
           OUT=androidApp/build/outputs/apk/full/debug
@@ -60,6 +93,10 @@ jobs:
           "$TOOLS/aapt2" dump badging nuvio-cast.apk | grep -E "^package|dkVersion|^application-label:|native-code|testOnly"
           "$TOOLS/aapt2" dump xmltree nuvio-cast.apk --file AndroidManifest.xml | grep -E "authorities|E: permission |NuvioCastOptionsProvider"
           sha256sum nuvio-cast.apk
+          for APK in earlier/*/*.apk nuvio-cast.apk; do
+            echo "SIGNER $APK $("$TOOLS/apksigner" verify --print-certs "$APK" | grep -o 'SHA-256 digest: .*' | head -1)"
+            echo "VERSION $APK $("$TOOLS/aapt2" dump badging "$APK" | grep -oE "versionCode='[0-9]+'" | head -1)"
+          done
       - uses: actions/upload-artifact@v7
         with:
           path: nuvio-cast.apk

@@ -73,7 +73,8 @@ android {
         applicationId = "com.nuvio.app"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = releaseAppVersionCode
+        // Test builds count up, so that each one is an update to the last.
+        versionCode = providers.gradleProperty("nuvio.cast.versionCode").orNull?.toInt() ?: releaseAppVersionCode
         versionName = releaseAppVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
