@@ -54,6 +54,8 @@ class HlsConverter(
     private var nextAudioPosition = -1L
     private val ahead = Executors.newSingleThreadExecutor { task -> Thread(task, "cast-convert").apply { isDaemon = true } }
     @Volatile private var closed = false
+    @Volatile private var lastRequested = 0
+    @Volatile private var producing = -1
 
     val isHevc: Boolean get() = video.isHevc
     val durationMs: Long get() = parts.last().endUs / 1_000
@@ -112,16 +114,32 @@ class HlsConverter(
 
     fun segment(index: Int, format: String): File {
         if (index !in parts.indices || format !in writers) throw UnsupportedMediaException("No such segment")
-        val result = synchronized(lock) { produce(index, format) }
-        if (index + 1 < parts.size && !closed) {
-            runCatching {
-                ahead.execute {
-                    // Skipped when the viewer has jumped elsewhere in the meantime.
-                    runCatching { synchronized(lock) { if (!closed && nextIndex == index + 1) produce(index + 1, format) } }
-                }
-            }
+        lastRequested = index
+        // A finished segment must not wait for the one being made, which can take long on a slow download.
+        val result = finished(index, format) ?: run {
+            // After a jump, what is being made is no longer wanted.
+            if (producing.let { it >= 0 && index !in it..it + LOOKAHEAD }) reader.close()
+            synchronized(lock) { produce(index, format) }
         }
+        if (!closed) runCatching { ahead.execute { produceAhead(index, format) } }
         return result
+    }
+
+    private fun finished(index: Int, format: String): File? = File(cacheDir, "$index.$format").takeIf(File::isFile)
+
+    private fun produceAhead(index: Int, format: String) {
+        for (next in index + 1..minOf(index + LOOKAHEAD, parts.lastIndex)) {
+            if (closed || lastRequested != index) return
+            if (finished(next, format) != null) continue
+            val made = runCatching {
+                synchronized(lock) {
+                    // Only onwards from the last segment; anything else would mean reading twice.
+                    if (closed || lastRequested != index || nextIndex != next) false
+                    else produce(next, format).isFile
+                }
+            }.getOrDefault(false)
+            if (!made) return
+        }
     }
 
     override fun close() {
@@ -140,6 +158,7 @@ class HlsConverter(
         if (closed) throw UnsupportedMediaException("Closed")
         val target = File(cacheDir, "$index.$format")
         if (target.isFile) return target
+        producing = index
         try {
             if (nextIndex != index) restartAt(index)
             val segment = readSegment(index)
@@ -150,10 +169,12 @@ class HlsConverter(
             nextIndex = -1
             reader.close()
             throw error
+        } finally {
+            producing = -1
         }
         cacheDir.listFiles().orEmpty().filter { file ->
             val number = file.name.substringBefore('.').toIntOrNull() ?: return@filter false
-            number < index - KEPT_BEHIND || number > index + 2
+            number < lastRequested - KEPT_BEHIND || number > lastRequested + LOOKAHEAD + 1
         }.forEach(File::delete)
         return target
     }
@@ -263,6 +284,8 @@ class HlsConverter(
         const val TARGET_US = 4_000_000L
         const val TOLERANCE_US = 600L
         const val KEPT_BEHIND = 3
+        /** About half a minute, to ride out a slow moment of a download. */
+        const val LOOKAHEAD = 7
         val BIBLIOGRAPHIC = mapOf(
             "ger" to "deu", "fre" to "fra", "chi" to "zho", "dut" to "nld", "gre" to "ell", "cze" to "ces",
             "per" to "fas", "rum" to "ron", "slo" to "slk", "alb" to "sqi", "arm" to "hye", "baq" to "eus",

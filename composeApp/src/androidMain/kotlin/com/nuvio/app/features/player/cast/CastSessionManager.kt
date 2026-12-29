@@ -6,7 +6,13 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
+import android.widget.Toast
+import androidx.mediarouter.media.MediaRouteSelector
+import androidx.mediarouter.media.MediaRouter
+import com.google.android.gms.cast.CastMediaControlIntent
+import com.google.android.gms.cast.CastStatusCodes
 import com.google.android.gms.cast.HlsSegmentFormat
 import com.google.android.gms.cast.HlsVideoSegmentFormat
 import com.google.android.gms.cast.MediaInfo
@@ -33,6 +39,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -90,7 +97,16 @@ internal object CastSessionManager {
     private var deliveries: List<Delivery> = emptyList()
     private var loadSettled = false
     private var usesRelay = false
+    private var loadedPositionMs = 0L
     private var lastPositionMs = 0L
+
+    private val mutableReconnecting = MutableStateFlow(false)
+    /** The TV dropped out by itself and is being called back. */
+    val reconnecting: StateFlow<Boolean> = mutableReconnecting.asStateFlow()
+    private var reconnectJob: Job? = null
+    private var routeId: String? = null
+    private val recentDrops = ArrayDeque<Long>()
+    private val recentBreaks = ArrayDeque<Long>()
 
     private val client: RemoteMediaClient? get() = session?.remoteMediaClient
 
@@ -185,6 +201,7 @@ internal object CastSessionManager {
         val currentAttempt = attempt
         mutableFailed.value = false
         loadSettled = false
+        loadedPositionMs = positionMs
         loadJob?.cancel()
         loadJob = scope.launch {
             mutablePreparing.value = true
@@ -342,9 +359,94 @@ internal object CastSessionManager {
         session = connected
         connected.remoteMediaClient?.registerCallback(MediaCallback)
         mutableConnection.value = CastConnection(true, connected.castDevice?.friendlyName)
+        routeId = appContext?.let { MediaRouter.getInstance(it).selectedRoute.id }
+        if (reconnectJob != null) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+            continueAfterDrop(connected)
+        }
+    }
+
+    /** The TV may have played on from what it had; only load again when it stopped. */
+    private fun continueAfterDrop(connected: CastSession) {
+        fun finish() {
+            if (session !== connected) return
+            mutableReconnecting.value = false
+            val state = client?.mediaStatus?.playerState ?: MediaStatus.PLAYER_STATE_IDLE
+            if (state == MediaStatus.PLAYER_STATE_IDLE || state == MediaStatus.PLAYER_STATE_UNKNOWN) {
+                load(lastPositionMs, true)
+            } else {
+                loadSettled = true
+            }
+        }
+        val remote = connected.remoteMediaClient ?: return finish()
+        remote.requestStatus().setResultCallback { finish() }
+    }
+
+    private fun onEnded(error: Int) {
+        if (reconnectJob != null) return
+        if (error == CastStatusCodes.SUCCESS || request == null) return onDisconnected()
+        Log.w(TAG, "The TV dropped out: $error")
+        val isNetwork = error in NetworkErrors
+        // Other reasons include someone choosing another app on the TV, so ask for it back only once.
+        if (!recentDrops.allow(if (isNetwork) 6 else 1)) return giveUp(error)
+        session?.remoteMediaClient?.unregisterCallback(MediaCallback)
+        session = null
+        loadJob?.cancel()
+        mutablePreparing.value = false
+        mutableReconnecting.value = true
+        reconnectJob = scope.launch(Dispatchers.Main) {
+            val context = appContext ?: return@launch giveUp(error)
+            val router = MediaRouter.getInstance(context)
+            val selector = MediaRouteSelector.Builder().addControlCategory(
+                CastMediaControlIntent.categoryForCast(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID),
+            ).build()
+            val discovery = object : MediaRouter.Callback() {}
+            router.addCallback(selector, discovery, MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY)
+            try {
+                repeat(8) {
+                    delay(3_000)
+                    router.routes.firstOrNull { it.id == routeId && it.isEnabled }?.let { route ->
+                        Log.i(TAG, "Calling the TV back")
+                        router.selectRoute(route)
+                        delay(9_000)
+                    }
+                }
+            } finally {
+                router.removeCallback(discovery)
+            }
+            giveUp(error)
+        }
+    }
+
+    private fun giveUp(error: Int) {
+        onDisconnected()
+        appContext?.let { Toast.makeText(it, "The TV disconnected (code $error)", Toast.LENGTH_LONG).show() }
+    }
+
+    /** Playback that worked and then broke, usually on a slow download, goes on from the same place. */
+    private fun onPlaybackBroke() {
+        if (lastPositionMs - loadedPositionMs < 5_000 || !recentBreaks.allow(5)) {
+            return onRejected(lastPositionMs, true, "playback error")
+        }
+        Log.w(TAG, "Playback broke at $lastPositionMs, going on")
+        loadSettled = false
+        load(lastPositionMs, true)
+    }
+
+    /** Counts events of the last ten minutes; false when there were already [limit]. */
+    private fun ArrayDeque<Long>.allow(limit: Int): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        while (isNotEmpty() && now - first() > 600_000) removeFirst()
+        if (size >= limit) return false
+        addLast(now)
+        return true
     }
 
     private fun onDisconnected() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        mutableReconnecting.value = false
         session?.remoteMediaClient?.unregisterCallback(MediaCallback)
         session = null
         loadJob?.cancel()
@@ -364,7 +466,7 @@ internal object CastSessionManager {
             if (!loadSettled || mutableFailed.value || status.playerState != MediaStatus.PLAYER_STATE_IDLE) return
             when (status.idleReason) {
                 // A stream can load and then fail as soon as the TV tries to decode it.
-                MediaStatus.IDLE_REASON_ERROR -> onRejected(lastPositionMs, true, "playback error")
+                MediaStatus.IDLE_REASON_ERROR -> onPlaybackBroke()
                 MediaStatus.IDLE_REASON_FINISHED -> {
                     usesRelay = false
                     updateLocks()
@@ -376,12 +478,12 @@ internal object CastSessionManager {
     private object SessionListener : SessionManagerListener<CastSession> {
         override fun onSessionStarted(session: CastSession, sessionId: String) = onConnected(session)
         override fun onSessionResumed(session: CastSession, wasSuspended: Boolean) = onConnected(session)
-        override fun onSessionEnded(session: CastSession, error: Int) = onDisconnected()
+        override fun onSessionEnded(session: CastSession, error: Int) = onEnded(error)
         override fun onSessionStarting(session: CastSession) = Unit
-        override fun onSessionStartFailed(session: CastSession, error: Int) = onDisconnected()
+        override fun onSessionStartFailed(session: CastSession, error: Int) = onEnded(error)
         override fun onSessionEnding(session: CastSession) = Unit
         override fun onSessionResuming(session: CastSession, sessionId: String) = Unit
-        override fun onSessionResumeFailed(session: CastSession, error: Int) = onDisconnected()
+        override fun onSessionResumeFailed(session: CastSession, error: Int) = onEnded(error)
         override fun onSessionSuspended(session: CastSession, reason: Int) = Unit
     }
 
@@ -455,4 +557,10 @@ internal object CastSessionManager {
     }.onFailure { Log.w(TAG, "Could not read the subtitles", it) }.getOrNull()
 
     private const val ReplacedStatus = 2103
+    private val NetworkErrors = setOf(
+        CastStatusCodes.NETWORK_ERROR,
+        CastStatusCodes.TIMEOUT,
+        CastStatusCodes.INTERRUPTED,
+        CastStatusCodes.DEVICE_CONNECTION_SUSPENDED,
+    )
 }

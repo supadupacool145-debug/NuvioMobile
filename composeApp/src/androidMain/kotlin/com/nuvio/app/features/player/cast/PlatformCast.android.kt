@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.StateFlow
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.cast_playing_on
 import nuvio.composeapp.generated.resources.cast_preparing
+import nuvio.composeapp.generated.resources.cast_reconnecting
 import nuvio.composeapp.generated.resources.cast_unsupported_stream
 import nuvio.composeapp.generated.resources.cast_your_tv
 import org.jetbrains.compose.resources.stringResource
@@ -68,6 +69,7 @@ internal actual fun CastPlayerSurface(
 ) {
     val connection by CastSessionManager.connection.collectAsStateWithLifecycle()
     val failed by CastSessionManager.failed.collectAsStateWithLifecycle()
+    val reconnecting by CastSessionManager.reconnecting.collectAsStateWithLifecycle()
     val preparing by CastSessionManager.preparing.collectAsStateWithLifecycle()
     val latestOnControllerReady by rememberUpdatedState(onControllerReady)
     val latestOnSnapshot by rememberUpdatedState(onSnapshot)
@@ -102,9 +104,9 @@ internal actual fun CastPlayerSurface(
                 color = Color.White,
                 textAlign = TextAlign.Center,
             )
-            if (preparing) {
+            if (preparing || reconnecting) {
                 Text(
-                    text = stringResource(Res.string.cast_preparing),
+                    text = stringResource(if (reconnecting) Res.string.cast_reconnecting else Res.string.cast_preparing),
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color.White.copy(alpha = 0.75f),
                     textAlign = TextAlign.Center,

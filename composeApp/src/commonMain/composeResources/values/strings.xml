@@ -2699,6 +2699,7 @@
     <string name="player_android_libmpv_output_gpu_desc">Compatibility renderer for devices that have issues with GPU next.</string>
     <string name="cast_playing_on">Playing on %1$s</string>
     <string name="cast_preparing">Getting the video ready for your TV…</string>
+    <string name="cast_reconnecting">Reconnecting to your TV…</string>
     <string name="cast_your_tv">your TV</string>
     <string name="cast_unsupported_stream">Your TV can't play this stream. Pick another one near the top of the list.</string>
 </resources>
