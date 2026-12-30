@@ -64,6 +64,7 @@ class HlsConverter private constructor(
     private var nextAudioPosition = -1L
     private val ahead = Executors.newSingleThreadExecutor { task -> Thread(task, "cast-convert").apply { isDaemon = true } }
     @Volatile private var closed = false
+    @Volatile private var brokenTries = 0
     private val isFilling = java.util.concurrent.atomic.AtomicBoolean()
     @Volatile private var lastRequested = 0
     @Volatile private var producing = -1
@@ -278,7 +279,8 @@ class HlsConverter private constructor(
     private fun finished(index: Int, format: String): File? = File(cacheDir, "$index.$format").takeIf(File::isFile)
 
     private fun produceAhead(index: Int, format: String) {
-        for (next in index + 1..minOf(index + STORED_AHEAD, parts.lastIndex)) {
+        // From the wanted piece itself, as the TV may have stopped asking for one that took too long.
+        for (next in index..minOf(index + STORED_AHEAD, parts.lastIndex)) {
             if (closed || lastRequested != index) return
             if (next in damaged || finished(next, format) != null) continue
             // Fewer pieces are enough when they are very large, and more would fill the phone.
@@ -287,10 +289,15 @@ class HlsConverter private constructor(
                 synchronized(lock) {
                     if (closed || lastRequested != index) false else produce(next, format).isFile
                 }
+            }.onSuccess { if (it) brokenTries = 0 }.onFailure { error ->
+                if (error is java.io.IOException && error !is SupersededException && error !is UnsupportedMediaException) brokenTries++
             }.getOrDefault(false)
             if (!made && next !in damaged) return
         }
     }
+
+    /** The download fails again and again, as opposed to being slow. */
+    val isDownloadBroken: Boolean get() = brokenTries >= 3
 
     /** Goes on loading ahead, also when the TV asks for nothing or an earlier try broke off. */
     fun fill(format: String) {

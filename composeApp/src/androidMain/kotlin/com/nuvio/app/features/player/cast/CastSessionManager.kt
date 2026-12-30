@@ -130,6 +130,8 @@ internal object CastSessionManager {
     private val intent = CastPlayIntent()
     /** The TV ran out of film and is paused until there is enough again for more than a moment. */
     private var holdJob: Job? = null
+    /** Set before the TV hears of it, as its answer must not pass for someone pressing pause. */
+    private var isHolding = false
     private var hasWarnedSlow = false
     private var playerOpen = false
     private var lastDurationMs = 0L
@@ -279,7 +281,7 @@ internal object CastSessionManager {
             return load(lastPositionMs, true)
         }
         // During a jump the TV starts by itself once the new place is ready.
-        if (pendingSeekMs != null || holdJob != null) return
+        if (pendingSeekMs != null || isHolding) return
         val remote = client ?: return
         if (hasLetGo(remote)) {
             load(lastPositionMs, true)
@@ -372,6 +374,7 @@ internal object CastSessionManager {
     private fun cancelHold() {
         holdJob?.cancel()
         holdJob = null
+        isHolding = false
         mutableHeadStart.value = null
     }
 
@@ -446,7 +449,7 @@ internal object CastSessionManager {
         val position = if (ended && duration > 0L) duration else remote.approximateStreamPosition.coerceAtLeast(0L)
         // A connection that just ended also says 0.
         if (!idle && position > 0L) lastPositionMs = position
-        val starting = (settling || holdJob != null) && intent.wantsPlaying
+        val starting = (settling || isHolding) && intent.wantsPlaying
         return PlayerPlaybackSnapshot(
             isLoading = (starting && !remote.isPlaying) || remote.isBuffering || remote.isLoadingNextItem ||
                 status.playerState == MediaStatus.PLAYER_STATE_LOADING,
@@ -516,7 +519,7 @@ internal object CastSessionManager {
                             return@launch if (next > start) load(next, intent.wantsPlaying) else onRejected(start, reason)
                         }
                         // The download is the problem, and no other format would help with that.
-                        if (++downloadTries <= (if (hasPlayed) 6 else 1)) {
+                        if (++downloadTries <= (if (hasPlayed) 3 else 1)) {
                             delay(2_000)
                             return@launch load(start, intent.wantsPlaying)
                         }
@@ -817,7 +820,7 @@ internal object CastSessionManager {
     private fun isStarving(): Boolean {
         val converted = (deliveries.getOrNull(attempt) as? Delivery.Converted)?.takeIf { loadSettled } ?: return false
         val remote = client ?: return false
-        if (mutableFailed.value || !intent.wantsPlaying || pendingSeekMs != null || settling || holdJob != null) return false
+        if (mutableFailed.value || !intent.wantsPlaying || pendingSeekMs != null || settling || isHolding) return false
         return remote.isBuffering && !converted.converter.isReady(remote.approximateStreamPosition, converted.format)
     }
 
@@ -827,16 +830,21 @@ internal object CastSessionManager {
         val delivery = deliveries.getOrNull(attempt) as? Delivery.Converted ?: return
         val position = remote.approximateStreamPosition.takeIf { it > 0L } ?: lastPositionMs
         Log.i(TAG, "The download is behind at $position, loading ahead")
+        isHolding = true
         remote.pause()
         holdJob = scope.launch {
             // Well below the time after which TVs close a paused film.
             loadAhead(delivery, position, maxWaitMs = 100_000)
+            if (delivery.converter.isDownloadBroken) {
+                // Loading anew finds out whether anything is left of the link, and says so if not.
+                return@launch load(position, intent.wantsPlaying)
+            }
             repeat(10) {
                 if (!intent.wantsPlaying || remote.isPlaying) return@repeat
                 if (remote.isPaused) remote.play()
                 delay(1_500)
             }
-            holdJob = null
+            isHolding = false
         }
     }
 
@@ -852,7 +860,7 @@ internal object CastSessionManager {
             while (true) {
                 val ready = withContext(Dispatchers.IO) { converter.readyAheadMs(positionMs, delivery.format) }
                 val waited = SystemClock.elapsedRealtime() - began
-                if (ready == Long.MAX_VALUE) return
+                if (ready == Long.MAX_VALUE || converter.isDownloadBroken) return
                 val gained = ready - before
                 val isFast = waited >= 1_000 && gained >= waited * 2
                 val wanted = if (isFast) FastHeadStartMs else SlowHeadStartMs
@@ -926,7 +934,7 @@ internal object CastSessionManager {
             intent.onTvState(
                 isPlaying = status.playerState == MediaStatus.PLAYER_STATE_PLAYING,
                 isPaused = status.playerState == MediaStatus.PLAYER_STATE_PAUSED,
-                busy = !loadSettled || pendingSeekMs != null || settling || holdJob != null,
+                busy = !loadSettled || pendingSeekMs != null || settling || isHolding,
             )
             if (loadSettled) applySubtitle()
             if (!loadSettled || mutableFailed.value || status.playerState != MediaStatus.PLAYER_STATE_IDLE) return
