@@ -74,6 +74,17 @@ private data class PendingP2pStreamOpen(
     val isAutoPlay: Boolean,
 )
 
+/** From the streams of one episode to the list of all; back from there does not return to the streams. */
+internal fun NuvioNavigator.openEpisodes(from: StreamRoute, show: DetailRoute) {
+    if (currentRoute != from) return
+    val below = routes.dropLast(1).lastOrNull() as? DetailRoute
+    if (below != null && below.type == show.type && below.id == show.id) {
+        popBackStack(expectedRoute = from)
+    } else {
+        navigate(show) { popUpTo<StreamRoute> { inclusive = true } }
+    }
+}
+
 @Composable
 internal fun StreamDestination(
     route: StreamRoute,
@@ -1030,6 +1041,23 @@ internal fun StreamDestination(
                     )
                 },
                 onBack = onBack,
+                onOpenEpisodes = launch.parentMetaId?.let { showId ->
+                    {
+                        navController.openEpisodes(
+                            from = route,
+                            show = DetailRoute(
+                                type = launch.parentMetaType ?: launch.type,
+                                id = showId,
+                                title = launch.title,
+                                episodeFocus = DetailEpisodeFocus(
+                                    effectiveVideoId,
+                                    launch.seasonNumber,
+                                    launch.episodeNumber,
+                                ),
+                            ),
+                        )
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
             )
         }
