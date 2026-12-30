@@ -22,6 +22,9 @@ import com.nuvio.app.features.watching.domain.isShortPlaceholderDuration
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import com.nuvio.app.features.player.cast.PlatformCast
+import com.nuvio.app.features.player.cast.bestForCast
+import com.nuvio.app.features.player.cast.isAtCastCredits
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -64,6 +67,16 @@ internal fun PlayerScreenRuntime.isAtNextEpisodeThreshold(): Boolean {
         thresholdPercent = playerSettingsUiState.nextEpisodeThresholdPercent,
         thresholdMinutesBeforeEnd = playerSettingsUiState.nextEpisodeThresholdMinutesBeforeEnd,
     )
+}
+
+/** While casting, the button comes with the credits, some time before anything starts by itself. */
+internal fun PlayerScreenRuntime.updateCastNextEpisodeButton() {
+    val duration = playbackSnapshot.durationMs
+    val position = playbackSnapshot.positionMs
+    val canOffer = PlatformCast.connection.value.connected && nextEpisodeInfo?.hasAired == true &&
+        playbackSnapshotKey == activePlaybackKey && initialSeekApplied && !isPartyControlLocked
+    if (canOffer && isAtCastCredits(position, duration, leadMs = 30_000L)) preloadNextEpisodeSources()
+    showCastNextEpisode = canOffer && !nextEpisodeCardDismissed && isAtCastCredits(position, duration)
 }
 
 internal fun PlayerScreenRuntime.cancelNextEpisodeAutoPlay() {
@@ -119,15 +132,18 @@ internal fun CoroutineScope.launchPlayerNextEpisodeAutoPlay(
     onCountdownChanged(null)
 
     val type = contentType ?: parentMetaType
+    // On a TV the order of the addon says little about what plays, so the TV's own ranking decides.
+    val isCasting = PlatformCast.connection.value.connected
     val shouldAutoSelectInManualMode =
         settings.streamAutoPlayMode == StreamAutoPlayMode.MANUAL &&
             (
+                isCasting ||
                 settings.streamAutoPlayNextEpisodeEnabled ||
                     settings.streamAutoPlayPreferBingeGroup
                 )
 
     val bingeGroupOnlyManualMode =
-        shouldAutoSelectInManualMode &&
+        shouldAutoSelectInManualMode && !isCasting &&
             (!settings.streamAutoPlayNextEpisodeEnabled ||
                 !settings.streamAutoPlayNextEpisodeFallbackEnabled) &&
             settings.streamAutoPlayPreferBingeGroup
@@ -193,7 +209,8 @@ internal fun CoroutineScope.launchPlayerNextEpisodeAutoPlay(
             .toSet() + UsenetPlayback.autoPlayAddonNames()
         val debridSettings = DebridSettingsRepository.snapshot()
 
-        val timeoutSeconds = settings.streamAutoPlayTimeoutSeconds
+        // Comparing needs all the addons, which rarely takes this long.
+        val timeoutSeconds = settings.streamAutoPlayTimeoutSeconds.let { if (isCasting && it < 12) 12 else it }
         val watchedPassesFilters = currentAddonName != null && if (currentAddonName in installedAddonNames) {
             effectiveSource != StreamAutoPlaySource.ENABLED_PLUGINS_ONLY &&
                 (effectiveSelectedAddons.isEmpty() || currentAddonName in effectiveSelectedAddons)
@@ -229,7 +246,7 @@ internal fun CoroutineScope.launchPlayerNextEpisodeAutoPlay(
 
         fun trySelectStream(streams: List<StreamItem>): StreamItem? =
             StreamAutoPlaySelector.selectAutoPlayStream(
-                streams = streams,
+                streams = if (isCasting) streams.bestForCast(currentStreamBingeGroup) else streams,
                 mode = effectiveMode,
                 regexPattern = effectiveRegex,
                 source = effectiveSource,
@@ -237,7 +254,7 @@ internal fun CoroutineScope.launchPlayerNextEpisodeAutoPlay(
                 selectedAddons = effectiveSelectedAddons,
                 selectedPlugins = effectiveSelectedPlugins,
                 preferredBingeGroup = preferredBingeGroup,
-                preferBingeGroupInSelection = settings.streamAutoPlayPreferBingeGroup,
+                preferBingeGroupInSelection = settings.streamAutoPlayPreferBingeGroup && !isCasting,
                 bingeGroupOnly = bingeGroupOnlyManualMode,
                 debridEnabled = debridSettings.canResolvePlayableLinks,
                 activeResolverProviderId = debridSettings.activeResolverProviderId,
@@ -247,19 +264,21 @@ internal fun CoroutineScope.launchPlayerNextEpisodeAutoPlay(
             groups.filter { it.addonId == watchedAddonId }.flatMap { it.streams }
 
         fun orderedStreams(groups: List<AddonStreamGroup>): List<StreamItem> {
+            if (isCasting) return groups.flatMap { it.streams }.bestForCast(currentStreamBingeGroup)
             if (watchedAddonId == null) return groups.flatMap { it.streams }
             val (watched, rest) = groups.partition { it.addonId == watchedAddonId }
             return (watched + rest).flatMap { it.streams }
         }
 
         fun tryFinalSelect(groups: List<AddonStreamGroup>): StreamItem? {
-            val watched = watchedAddonStreams(groups)
+            // Out of all of them, not only those of the addon watched last.
+            val watched = if (isCasting) emptyList() else watchedAddonStreams(groups)
             val fromWatched = if (watched.isEmpty()) null else trySelectStream(watched)
             return fromWatched ?: orderedStreams(groups).takeIf { it.isNotEmpty() }?.let(::trySelectStream)
         }
 
         fun tryBingeGroupOnly(streams: List<StreamItem>): StreamItem? {
-            if (preferredBingeGroup == null || !settings.streamAutoPlayPreferBingeGroup) return null
+            if (isCasting || preferredBingeGroup == null || !settings.streamAutoPlayPreferBingeGroup) return null
             return StreamAutoPlaySelector.selectAutoPlayStream(
                 streams = streams,
                 mode = effectiveMode,

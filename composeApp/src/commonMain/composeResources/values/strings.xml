@@ -2701,6 +2701,7 @@
     <string name="cast_preparing">Getting the video ready for your TV…</string>
     <string name="cast_reconnecting">Reconnecting to your TV…</string>
     <string name="cast_download_failed">This stream isn't downloading. Press play to try again, or pick one with more seeders.</string>
+    <string name="cast_loading_ahead">Loading ahead so it stops less… %1$d%</string>
     <string name="cast_sleeping">Your TV closed the video. Your place is saved, press play to carry on.</string>
     <string name="cast_your_tv">your TV</string>
     <string name="cast_unsupported_stream">Your TV can't play this stream. Pick another one near the top of the list.</string>

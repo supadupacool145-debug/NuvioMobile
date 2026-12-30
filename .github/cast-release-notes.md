@@ -11,6 +11,8 @@ Nuvio for Android phones, with a cast button that plays on a Chromecast or Andro
 - Skipping gets the new spot ready before the TV jumps to it
 - A paused film stays paused; if the TV closes it, pressing play picks up where you were
 - Episodes button on the stream list, to pick another episode when coming from Continue Watching
+- Loads up to four minutes ahead, and waits a little longer at the start so that it stops less later
+- A next episode button with the credits, which picks the version that suits the TV best
 - Keeps going through damaged spots in a file, lost sound and a TV that hangs, and says when a stream isn't downloading
 - Uncompressed sound in MKV files, and any number of addon subtitles in one film
 

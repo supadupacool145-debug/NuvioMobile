@@ -686,7 +686,7 @@ private fun BoxScope.RenderPlaybackOverlays(
         overlayBottomPadding = overlayBottomPadding,
         isSeries = isSeries,
         nextEpisodeInfo = nextEpisodeInfo,
-        showNextEpisodeCard = showNextEpisodeCard,
+        showNextEpisodeCard = showNextEpisodeCard || showCastNextEpisode,
         nextEpisodeAutoPlaySearching = nextEpisodeAutoPlaySearching,
         nextEpisodeAutoPlaySourceName = nextEpisodeAutoPlaySourceName,
         nextEpisodeAutoPlayCountdown = nextEpisodeAutoPlayCountdown,
@@ -698,6 +698,7 @@ private fun BoxScope.RenderPlaybackOverlays(
             cancelNextEpisodeAutoPlay()
             nextEpisodeCardDismissed = true
             showNextEpisodeCard = false
+            showCastNextEpisode = false
         },
         stillWatchingCountdown = stillWatchingCountdown,
         onContinueStillWatching = { if (!partyBlocksControl()) onStillWatchingContinue() },

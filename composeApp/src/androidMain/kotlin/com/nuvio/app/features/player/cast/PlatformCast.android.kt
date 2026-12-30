@@ -34,6 +34,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.cast_download_failed
+import nuvio.composeapp.generated.resources.cast_loading_ahead
 import nuvio.composeapp.generated.resources.cast_playing_on
 import nuvio.composeapp.generated.resources.cast_preparing
 import nuvio.composeapp.generated.resources.cast_reconnecting
@@ -75,6 +76,7 @@ internal actual fun CastPlayerSurface(
     val reconnecting by CastSessionManager.reconnecting.collectAsStateWithLifecycle()
     val sleeping by CastSessionManager.sleeping.collectAsStateWithLifecycle()
     val preparing by CastSessionManager.preparing.collectAsStateWithLifecycle()
+    val headStart by CastSessionManager.headStart.collectAsStateWithLifecycle()
     val latestOnControllerReady by rememberUpdatedState(onControllerReady)
     val latestOnSnapshot by rememberUpdatedState(onSnapshot)
     val controller = remember { CastPlayerController() }
@@ -108,9 +110,10 @@ internal actual fun CastPlayerSurface(
                 color = Color.White,
                 textAlign = TextAlign.Center,
             )
-            if (preparing || reconnecting || sleeping) {
+            if (preparing || reconnecting || sleeping || headStart != null) {
+                val percent = headStart
                 Text(
-                    text = stringResource(
+                    text = if (percent != null) stringResource(Res.string.cast_loading_ahead, percent) else stringResource(
                         when {
                             sleeping -> Res.string.cast_sleeping
                             reconnecting -> Res.string.cast_reconnecting

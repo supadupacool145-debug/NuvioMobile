@@ -64,6 +64,7 @@ class HlsConverter private constructor(
     private var nextAudioPosition = -1L
     private val ahead = Executors.newSingleThreadExecutor { task -> Thread(task, "cast-convert").apply { isDaemon = true } }
     @Volatile private var closed = false
+    private val isFilling = java.util.concurrent.atomic.AtomicBoolean()
     @Volatile private var lastRequested = 0
     @Volatile private var producing = -1
     /** Where a jump in progress goes, or -1. */
@@ -277,20 +278,41 @@ class HlsConverter private constructor(
     private fun finished(index: Int, format: String): File? = File(cacheDir, "$index.$format").takeIf(File::isFile)
 
     private fun produceAhead(index: Int, format: String) {
-        for (next in index + 1..minOf(index + LOOKAHEAD, parts.lastIndex)) {
+        for (next in index + 1..minOf(index + STORED_AHEAD, parts.lastIndex)) {
             if (closed || lastRequested != index) return
-            if (finished(next, format) != null) continue
-            // A few very large pieces are enough, and more would fill the phone.
-            if (next > index + 2 && storedBytes() > MAX_AHEAD_BYTES) return
+            if (next in damaged || finished(next, format) != null) continue
+            // Fewer pieces are enough when they are very large, and more would fill the phone.
+            if (next > index + 2 && storedBytes { it > index } > minOf(MAX_AHEAD_BYTES, cacheDir.usableSpace / 3)) return
             val made = runCatching {
                 synchronized(lock) {
-                    // Only onwards from the last segment; anything else would mean reading twice.
-                    if (closed || lastRequested != index || nextIndex != next) false
-                    else produce(next, format).isFile
+                    if (closed || lastRequested != index) false else produce(next, format).isFile
                 }
             }.getOrDefault(false)
-            if (!made) return
+            if (!made && next !in damaged) return
         }
+    }
+
+    /** Goes on loading ahead, also when the TV asks for nothing or an earlier try broke off. */
+    fun fill(format: String) {
+        if (closed || !isFilling.compareAndSet(false, true)) return
+        val queued = runCatching {
+            ahead.execute {
+                try {
+                    produceAhead(lastRequested, format)
+                } finally {
+                    isFilling.set(false)
+                }
+            }
+        }
+        if (queued.isFailure) isFilling.set(false)
+    }
+
+    /** How much can be played from [positionMs] without another download; [Long.MAX_VALUE] up to the end. */
+    fun readyAheadMs(positionMs: Long, format: String): Long {
+        val first = startingAt(positionMs).first
+        val missing = (first..parts.lastIndex).firstOrNull { it !in damaged && finished(it, format) == null }
+            ?: return Long.MAX_VALUE
+        return (parts[missing].startUs / 1_000 - positionMs).coerceAtLeast(0L)
     }
 
     override fun close() {
@@ -327,7 +349,7 @@ class HlsConverter private constructor(
         }
         cacheDir.listFiles().orEmpty().filter { file ->
             val number = file.name.substringBefore('.').toIntOrNull() ?: return@filter false
-            number < lastRequested - KEPT_BEHIND || number > lastRequested + LOOKAHEAD + 1
+            number < lastRequested - KEPT_BEHIND || number > lastRequested + STORED_AHEAD + 1
         }.forEach(File::delete)
         var stored = storedBytes()
         if (stored > MAX_STORED_BYTES) {
@@ -344,7 +366,9 @@ class HlsConverter private constructor(
         return target
     }
 
-    private fun storedBytes(): Long = cacheDir.listFiles().orEmpty().sumOf(File::length)
+    private fun storedBytes(isCounted: (Int) -> Boolean = { true }): Long = cacheDir.listFiles().orEmpty()
+        .filter { file -> file.name.substringBefore('.').toIntOrNull()?.let(isCounted) == true }
+        .sumOf(File::length)
 
     private fun restartAt(index: Int) {
         val part = parts[index]
@@ -481,8 +505,8 @@ class HlsConverter private constructor(
             }
         }
 
-        private const val MAX_AHEAD_BYTES = 300L * 1024 * 1024
-        private const val MAX_STORED_BYTES = 500L * 1024 * 1024
+        private const val MAX_AHEAD_BYTES = 400L * 1024 * 1024
+        private const val MAX_STORED_BYTES = 600L * 1024 * 1024
         private const val MAX_SUBTITLES = 40
         private const val EXTERNAL_SLOTS = 4
         private const val SUBTITLE_WAIT_NS = 20_000_000_000L
@@ -495,7 +519,10 @@ class HlsConverter private constructor(
         private const val KEPT_BEHIND = 15
         private const val JUMP_WAIT_NS = 25_000_000_000L
         /** About half a minute, to ride out a slow moment of a download. */
+        /** Pieces so close that waiting for them is quicker than starting to read elsewhere. */
         private const val LOOKAHEAD = 7
+        /** About four minutes, to get over the times when a download is slow. */
+        private const val STORED_AHEAD = 60
         private val BIBLIOGRAPHIC = mapOf(
             "ger" to "deu", "fre" to "fra", "chi" to "zho", "dut" to "nld", "gre" to "ell", "cze" to "ces",
             "per" to "fas", "rum" to "ron", "slo" to "slk", "alb" to "sqi", "arm" to "hye", "baq" to "eus",

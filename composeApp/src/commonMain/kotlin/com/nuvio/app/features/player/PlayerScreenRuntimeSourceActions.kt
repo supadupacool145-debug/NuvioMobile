@@ -651,6 +651,7 @@ private data class EpisodeResume(val positionMs: Long, val fraction: Float?)
 
 private fun PlayerScreenRuntime.resetEpisodePanelAndNextEpisodeState() {
     showNextEpisodeCard = false
+    showCastNextEpisode = false
     showSourcesPanel = false
     showEpisodesPanel = false
     showChaptersPanel = false
