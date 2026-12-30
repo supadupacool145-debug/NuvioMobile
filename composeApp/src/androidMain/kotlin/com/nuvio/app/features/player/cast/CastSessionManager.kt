@@ -554,6 +554,8 @@ internal object CastSessionManager {
                 if (request !== current || attempt != currentAttempt || subtitleUrl != subtitle) return@setResultCallback
                 when {
                     result.status.isSuccess -> {
+                        // Play or pause may have been pressed since the TV was told how to start.
+                        if (!intent.wantsPlaying) remote.pause() else if (remote.isPaused) remote.play()
                         loadSettled = true
                         applySubtitle()
                     }
