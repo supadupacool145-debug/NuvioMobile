@@ -19,27 +19,28 @@ class AudioTrackInfo(
     val codecPrivate: ByteArray,
     val sampleRate: Int,
     val channels: Int,
+    val bitDepth: Int = 0,
 )
 
 /**
  * Presents a Matroska file as an HLS stream. The picture is only repackaged; sound that Cast devices
  * do not play is converted to stereo AAC. Segments are made when they are asked for, and one ahead.
  */
-class HlsConverter(
+class HlsConverter private constructor(
     private val source: ByteSource,
+    private val reader: SeekableReader,
     private val cacheDir: File,
-    preferredLanguages: List<String> = emptyList(),
+    preferredLanguages: List<String>,
     private val transcoderFor: (AudioTrackInfo) -> AudioTranscoder?,
 ) : Closeable {
     private class Part(val startUs: Long, val endUs: Long, val position: Long)
 
-    private val reader = SeekableReader(source)
     private val file = MatroskaFile.parse(reader)
     private val videoTrack = file.tracks.firstOrNull(VideoConfig::supports)
         ?: throw UnsupportedMediaException("No H.264 or HEVC video")
     private val video = VideoConfig(videoTrack)
-    private val audioTrack = chooseAudio(preferredLanguages)
-    private val copiedAudio = audioTrack?.let(::copyableAac)
+    private val audioTrack: MatroskaTrack?
+    private val copiedAudio: AacConfig?
     private val audio: AacConfig?
     private var transcoder: AudioTranscoder? = null
 
@@ -67,21 +68,33 @@ class HlsConverter(
     @Volatile private var producing = -1
     /** Where a jump in progress goes, or -1. */
     @Volatile private var jumpTarget = -1
+    /** Parts of the film that cannot be read, however often they are asked for. */
+    private val damaged = ConcurrentHashMap.newKeySet<Int>()
 
     val isHevc: Boolean get() = video.isHevc
     val durationMs: Long get() = parts.last().endUs / 1_000
     val description: String
 
     init {
-        audio = copiedAudio ?: audioTrack?.let { track ->
-            transcoder = newTranscoder(track)
-            transcoder?.config
+        var chosen: MatroskaTrack? = null
+        var copied: AacConfig? = null
+        // A film with sound in another language beats a silent one.
+        for (track in audioByPreference(preferredLanguages)) {
+            copied = copyableAac(track)
+            if (copied == null) transcoder = newTranscoder(track)
+            if (copied != null || transcoder != null) {
+                chosen = track
+                break
+            }
         }
+        audioTrack = chosen
+        copiedAudio = copied
+        audio = copied ?: transcoder?.config
         writers = buildMap {
             if (!video.isHevc && audio?.fitsAdts != false) put("ts", TsSegmentWriter(video, audio))
             put("m4s", Mp4SegmentWriter(video, audio, frameDuration))
         }
-        description = "${video.codecs} ${video.width}x${video.height}, audio ${audioTrack?.codecId ?: "none"} " +
+        description = "${video.codecs} ${video.width}x${video.height}, audio ${(audioTrack ?: file.tracks.firstOrNull(MatroskaTrack::isAudio))?.codecId ?: "none"} " +
             when {
                 copiedAudio != null -> "copied"
                 audio != null -> "converted"
@@ -124,6 +137,12 @@ class HlsConverter(
         if (externalCount == EXTERNAL_SLOTS) return null
         external[externalCount] = webVtt
         externalName(externalCount++)
+    }
+
+    /** Frees the places of whole files. Only before a new address is given out, as players remember them. */
+    fun clearExternalSubtitles() = synchronized(external) {
+        external.fill(null)
+        externalCount = 0
     }
 
     /** [track] is an index into [subtitles], or `e` and the place of an external file. */
@@ -209,12 +228,19 @@ class HlsConverter(
         jumpTarget = needed.first
         try {
             needed.forEach { index ->
-                if (jumpTarget != needed.first) throw UnsupportedMediaException("Another jump")
+                if (jumpTarget != needed.first) throw SupersededException("Another jump")
                 make(index, format)
             }
         } finally {
             if (jumpTarget == needed.first) jumpTarget = -1
         }
+    }
+
+    /** [positionMs], or the next place that can be read when that one is damaged. */
+    fun pastDamage(positionMs: Long): Long {
+        if (startingAt(positionMs).none { it in damaged }) return positionMs
+        val next = (startingAt(positionMs).last + 1..parts.lastIndex).firstOrNull { it !in damaged && it - 1 !in damaged }
+        return next?.let { parts[it].startUs / 1_000 + 1_100 } ?: positionMs
     }
 
     /** What the TV asks for. During a jump it still asks for the old place, which must not get in the way. */
@@ -226,7 +252,7 @@ class HlsConverter(
                 finished(index, format)?.let { return it }
                 Thread.sleep(50)
             }
-            return finished(index, format) ?: throw UnsupportedMediaException("Left behind")
+            return finished(index, format) ?: throw SupersededException("Left behind")
         }
         return make(index, format, ::isLeftBehind)
     }
@@ -237,10 +263,10 @@ class HlsConverter(
         // A finished segment must not wait for the one being made, which can take long on a slow download.
         val result = finished(index, format) ?: run {
             // After a jump, what is being made is no longer wanted.
-            if (producing.let { it >= 0 && index !in it..it + LOOKAHEAD }) reader.close()
+            if (producing.let { it >= 0 && index !in it..it + LOOKAHEAD }) reader.abort()
             synchronized(lock) {
                 // A jump may have started while this waited for its turn.
-                if (isUnwanted()) throw UnsupportedMediaException("Left behind")
+                if (isUnwanted()) throw SupersededException("Left behind")
                 produce(index, format)
             }
         }
@@ -254,6 +280,8 @@ class HlsConverter(
         for (next in index + 1..minOf(index + LOOKAHEAD, parts.lastIndex)) {
             if (closed || lastRequested != index) return
             if (finished(next, format) != null) continue
+            // A few very large pieces are enough, and more would fill the phone.
+            if (next > index + 2 && storedBytes() > MAX_AHEAD_BYTES) return
             val made = runCatching {
                 synchronized(lock) {
                     // Only onwards from the last segment; anything else would mean reading twice.
@@ -281,16 +309,18 @@ class HlsConverter(
         if (closed) throw UnsupportedMediaException("Closed")
         val target = File(cacheDir, "$index.$format")
         if (target.isFile) return target
+        reader.allow()
         producing = index
         try {
             if (nextIndex != index) restartAt(index)
             val segment = readSegment(index)
             val partial = File(cacheDir, "$index.$format.part")
             partial.writeBytes(writers.getValue(format).write(segment))
-            partial.renameTo(target)
-        } catch (error: Exception) {
+            if (!partial.renameTo(target)) throw java.io.IOException("Could not store a piece")
+        } catch (error: Throwable) {
             nextIndex = -1
-            reader.close()
+            reader.drop()
+            if (error is UnsupportedMediaException) damaged += index
             throw error
         } finally {
             producing = -1
@@ -299,14 +329,29 @@ class HlsConverter(
             val number = file.name.substringBefore('.').toIntOrNull() ?: return@filter false
             number < lastRequested - KEPT_BEHIND || number > lastRequested + LOOKAHEAD + 1
         }.forEach(File::delete)
+        var stored = storedBytes()
+        if (stored > MAX_STORED_BYTES) {
+            cacheDir.listFiles().orEmpty()
+                .mapNotNull { file -> file.name.substringBefore('.').toIntOrNull()?.let { it to file } }
+                .filter { it.first < lastRequested - 1 }
+                .sortedBy { it.first }
+                .forEach { (_, file) ->
+                    if (stored <= MAX_STORED_BYTES) return@forEach
+                    stored -= file.length()
+                    file.delete()
+                }
+        }
         return target
     }
+
+    private fun storedBytes(): Long = cacheDir.listFiles().orEmpty().sumOf(File::length)
 
     private fun restartAt(index: Int) {
         val part = parts[index]
         if (audioTrack != null && copiedAudio == null && audio != null) {
             transcoder?.close()
-            transcoder = newTranscoder(audioTrack)
+            transcoder = null
+            transcoder = newTranscoder(audioTrack) ?: throw java.io.IOException("No free sound converter")
         }
         nextAudioPosition = -1L
         val iterator = file.frames(reader, part.position, setOfNotNull(videoTrack, audioTrack.takeIf { audio != null }) + textTracks)
@@ -331,8 +376,17 @@ class HlsConverter(
         pendingKey?.let { pictures += it.toSample() }
         pendingKey = null
         var reachedEnd = true
-        while (iterator.hasNext()) {
-            val frame = iterator.next()
+        var isDamaged = false
+        while (true) {
+            val frame = try {
+                if (!iterator.hasNext()) break
+                iterator.next()
+            } catch (error: UnsupportedMediaException) {
+                // What came before the damage is fine, and the next part starts afresh behind it.
+                if (pictures.isEmpty()) throw error
+                isDamaged = true
+                break
+            }
             if (frame.track === videoTrack) {
                 if (end != null && frame.isKey && frame.timeUs >= end - TOLERANCE_US) {
                     pendingKey = frame
@@ -352,7 +406,8 @@ class HlsConverter(
             }
         }
         if (reachedEnd) transcoder?.finish()?.let { sound += it }
-        nextIndex = index + 1
+        if (pictures.isEmpty()) throw UnsupportedMediaException("No picture in part $index")
+        nextIndex = if (isDamaged) -1 else index + 1
         texts[index] = cues.map(StringBuilder::toString)
         return MediaSegment(index, pictures, sound)
     }
@@ -385,15 +440,12 @@ class HlsConverter(
         }
     }
 
-    private fun chooseAudio(languages: List<String>): MatroskaTrack? {
+    private fun audioByPreference(languages: List<String>): List<MatroskaTrack> {
         val candidates = file.tracks.filter(MatroskaTrack::isAudio)
         val main = candidates.filterNot { it.name.orEmpty().contains("commentary", ignoreCase = true) }.ifEmpty { candidates }
-        languages.forEach { wanted ->
-            main.filter { sameLanguage(it.language, wanted) }.let { matches ->
-                (matches.firstOrNull(MatroskaTrack::isDefault) ?: matches.firstOrNull())?.let { return it }
-            }
-        }
-        return main.firstOrNull(MatroskaTrack::isDefault) ?: main.firstOrNull()
+        val byDefault = main.sortedByDescending(MatroskaTrack::isDefault)
+        val wanted = languages.flatMap { language -> byDefault.filter { sameLanguage(it.language, language) } }
+        return (wanted + byDefault + candidates).distinct()
     }
 
     private fun sameLanguage(first: String?, second: String): Boolean {
@@ -410,9 +462,27 @@ class HlsConverter(
     }
 
     private fun newTranscoder(track: MatroskaTrack): AudioTranscoder? =
-        transcoderFor(AudioTrackInfo(track.codecId, track.codecPrivate, track.sampleRate, track.channels))
+        transcoderFor(AudioTrackInfo(track.codecId, track.codecPrivate, track.sampleRate, track.channels, track.bitDepth))
 
     companion object {
+        operator fun invoke(
+            source: ByteSource,
+            cacheDir: File,
+            preferredLanguages: List<String> = emptyList(),
+            transcoderFor: (AudioTrackInfo) -> AudioTranscoder?,
+        ): HlsConverter {
+            val reader = SeekableReader(source)
+            return try {
+                HlsConverter(source, reader, cacheDir, preferredLanguages, transcoderFor)
+            } catch (error: Throwable) {
+                // Nobody else could close it.
+                reader.close()
+                throw error
+            }
+        }
+
+        private const val MAX_AHEAD_BYTES = 300L * 1024 * 1024
+        private const val MAX_STORED_BYTES = 500L * 1024 * 1024
         private const val MAX_SUBTITLES = 40
         private const val EXTERNAL_SLOTS = 4
         private const val SUBTITLE_WAIT_NS = 20_000_000_000L

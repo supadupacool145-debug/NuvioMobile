@@ -28,14 +28,44 @@ class CastAudioTranscoder private constructor(private val decoder: PcmDecoder, s
     private var resamplePhase = 0.0
     private var heldLeft = 0f
     private var heldRight = 0f
+    private var firstTimeUs = -1L
+    private var isDecoderLost = false
 
     override fun convert(data: ByteArray, timeUs: Long): List<AacFrame> {
-        decoder.decode(data, timeUs, ::onPcm)
+        if (firstTimeUs < 0) firstTimeUs = timeUs
+        if (!isDecoderLost) {
+            try {
+                decoder.decode(data, timeUs, ::onPcm)
+            } catch (error: InterruptedException) {
+                throw error
+            } catch (error: Exception) {
+                // The film goes on in silence, until a jump starts a new decoder.
+                Log.w("NuvioCast", "Sound decoder lost", error)
+                isDecoderLost = true
+            }
+        }
+        // Sound that stays away would stop the TV, which waits for it. Decoders hold back far less than this.
+        val now = timeUs * outputRate / 1_000_000
+        val reached = if (written >= 0) written else firstTimeUs * outputRate / 1_000_000
+        if (now - reached > outputRate) silenceUntil(now - outputRate / 2)
         return encoder.take()
     }
 
+    private fun silenceUntil(position: Long) {
+        if (written < 0) {
+            written = firstTimeUs * outputRate / 1_000_000
+            encoder.start(written)
+        }
+        val quiet = ShortArray(outputRate * 2)
+        while (written < position) {
+            val count = minOf(position - written, outputRate.toLong()).toInt()
+            encoder.write(quiet, count)
+            written += count
+        }
+    }
+
     override fun finish(): List<AacFrame> {
-        decoder.finish(::onPcm)
+        if (!isDecoderLost) runCatching { decoder.finish(::onPcm) }
         encoder.finish()
         return encoder.take()
     }
@@ -53,17 +83,18 @@ class CastAudioTranscoder private constructor(private val decoder: PcmDecoder, s
         }
         // Fill real gaps with silence so that the sound stays with the picture.
         val gap = expected - written
-        if (gap > outputRate / 10 && gap < outputRate * 30L) {
-            encoder.write(ShortArray(gap.toInt() * 2), gap.toInt())
-            written += gap
-        }
+        if (gap > outputRate / 10 && gap < outputRate * 600L) silenceUntil(expected)
+        // Sound for a time that already went out would push everything after it back.
+        val late = if (gap < -outputRate) minOf(-gap * rate / outputRate, frames.toLong()).toInt() else 0
+        if (late == frames) return
         val step = rate.toDouble() / outputRate
         val room = (frames / step).toInt() + 2
         if (stereo.size < room * 2) stereo = ShortArray(room * 2)
         var produced = 0
         var position = resamplePhase
-        for (index in 0 until frames) {
-            val at = index * channels
+        val used = frames - late
+        for (index in 0 until used) {
+            val at = (index + late) * channels
             val left = mix(pcm, at, channels, right = false)
             val right = mix(pcm, at, channels, right = true)
             // Linear interpolation between the previous and this frame.
@@ -77,7 +108,7 @@ class CastAudioTranscoder private constructor(private val decoder: PcmDecoder, s
             heldLeft = left
             heldRight = right
         }
-        resamplePhase = position - frames
+        resamplePhase = position - used
         encoder.write(stereo, produced)
         written += produced
     }
@@ -128,6 +159,8 @@ class CastAudioTranscoder private constructor(private val decoder: PcmDecoder, s
                 codec == "A_FLAC" -> "audio/flac"
                 codec == "A_OPUS" -> "audio/opus"
                 codec == "A_VORBIS" -> "audio/vorbis"
+                codec == "A_MPEG/L2" -> "audio/mpeg-L2"
+                codec.startsWith("A_PCM/") -> return RawPcmDecoder(track)
                 else -> return null
             }
             val needsSetup = mime in setOf("audio/mp4a-latm", "audio/flac", "audio/opus", "audio/vorbis")
@@ -148,6 +181,34 @@ private interface PcmDecoder {
     fun decode(data: ByteArray, timeUs: Long, sink: PcmSink)
     fun finish(sink: PcmSink)
     fun close()
+}
+
+/** Sound that is stored as it is. */
+private class RawPcmDecoder(private val track: AudioTrackInfo) : PcmDecoder {
+    private val isFloat = track.matroskaCodec == "A_PCM/FLOAT/IEEE"
+    private val isBigEndian = track.matroskaCodec == "A_PCM/INT/BIG"
+    private val width = track.bitDepth / 8
+
+    init {
+        require(if (isFloat) width == 4 else width in 2..4) { "PCM of ${track.bitDepth} bits" }
+        require(track.channels > 0 && track.sampleRate > 0)
+    }
+
+    override fun decode(data: ByteArray, timeUs: Long, sink: PcmSink) {
+        val frames = data.size / (width * track.channels)
+        val samples = FloatArray(frames * track.channels) { index ->
+            var value = 0
+            for (byte in 0 until width) {
+                val at = index * width + if (isBigEndian) byte else width - 1 - byte
+                value = (value shl 8) or (data[at].toInt() and 0xFF)
+            }
+            if (isFloat) Float.fromBits(value) else (value shl (32 - 8 * width)) / 2_147_483_648f
+        }
+        if (frames > 0) sink(samples, frames, track.channels, track.sampleRate, timeUs)
+    }
+
+    override fun finish(sink: PcmSink) = Unit
+    override fun close() = Unit
 }
 
 private class FfmpegPcmDecoder(mime: String, track: AudioTrackInfo) : PcmDecoder {

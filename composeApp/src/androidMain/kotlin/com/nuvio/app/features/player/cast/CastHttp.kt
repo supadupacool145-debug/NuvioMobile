@@ -10,7 +10,13 @@ import java.net.URI
 import java.net.URL
 
 /** HttpURLConnection does not follow redirects between http and https, which debrid links use. */
-internal fun openFollowingRedirects(address: String, headers: Map<String, String>, range: String?): HttpURLConnection {
+internal fun openFollowingRedirects(
+    address: String,
+    headers: Map<String, String>,
+    range: String?,
+    /** Told of every connection before it waits for an answer, so that waiting can be cut short. */
+    onOpen: (HttpURLConnection) -> Unit = {},
+): HttpURLConnection {
     var url = URL(address)
     val origin = url.host
     repeat(8) {
@@ -27,8 +33,14 @@ internal fun openFollowingRedirects(address: String, headers: Map<String, String
             }
         }
         range?.let { connection.setRequestProperty("Range", it) }
-        val location = connection.getHeaderField("Location")
-        if (connection.responseCode !in 300..399 || location == null) return connection
+        onOpen(connection)
+        val location = try {
+            connection.getHeaderField("Location").takeIf { connection.responseCode in 300..399 }
+        } catch (error: IOException) {
+            connection.disconnect()
+            throw error
+        }
+        if (location == null) return connection
         connection.disconnect()
         url = URL(url, location)
         if (url.protocol != "http" && url.protocol != "https") throw IOException("Unsupported redirect")
@@ -67,7 +79,8 @@ private class HttpByteSource(private val url: String, private val headers: Map<S
 
     override fun open(position: Long): InputStream = object : InputStream() {
         private var at = position
-        private var connection: HttpURLConnection? = null
+        @Volatile private var connection: HttpURLConnection? = null
+        private var isConnected = false
         private var failures = 0
         @Volatile private var closed = false
 
@@ -81,7 +94,8 @@ private class HttpByteSource(private val url: String, private val headers: Map<S
                 if (closed) throw IOException("Closed")
                 if (at >= length) return -1
                 try {
-                    val input = (connection ?: connect().also { connection = it }).inputStream
+                    if (!isConnected) connect()
+                    val input = connection?.inputStream ?: throw IOException("Closed")
                     val read = input.read(buffer, offset, count)
                     if (read > 0) {
                         at += read
@@ -92,20 +106,30 @@ private class HttpByteSource(private val url: String, private val headers: Map<S
                 } catch (error: IOException) {
                     connection?.disconnect()
                     connection = null
+                    isConnected = false
                     if (closed || ++failures > 4) throw error
                     Thread.sleep(500L * failures)
                 }
             }
         }
 
-        private fun connect(): HttpURLConnection {
-            val opened = openFollowingRedirects(url, headers, "bytes=$at-")
+        private fun connect() {
+            val opened = openFollowingRedirects(url, headers, "bytes=$at-") {
+                connection = it
+                // Closed in the meantime, so nobody will cut this one short.
+                if (closed) throw IOException("Closed")
+            }
             val status = opened.responseCode
             if (status != 206 && !(status == 200 && at == 0L)) {
                 opened.disconnect()
                 throw IOException("Status $status")
             }
-            return opened
+            connection = opened
+            isConnected = true
+            if (closed) {
+                opened.disconnect()
+                throw IOException("Closed")
+            }
         }
 
         override fun close() {

@@ -4,7 +4,11 @@ import java.io.EOFException
 import java.io.IOException
 import java.util.zip.InflaterInputStream
 
+/** The film itself is the problem, as opposed to a slow or broken connection. */
 internal class UnsupportedMediaException(message: String) : IOException(message)
+
+/** Something newer is wanted instead. */
+internal class SupersededException(message: String) : IOException(message)
 
 internal class MatroskaTrack(
     val number: Long,
@@ -23,6 +27,7 @@ internal class MatroskaTrack(
     /** Bytes removed from the front of every frame, or null. */
     val strippedHeader: ByteArray?,
     val zlib: Boolean,
+    val bitDepth: Int = 0,
 ) {
     val isVideo get() = type == 1
     val isAudio get() = type == 2
@@ -69,7 +74,10 @@ internal class MatroskaFile private constructor(
                 }
                 when (id) {
                     ID_CLUSTER -> Unit // Its children follow directly.
-                    ID_TIMESTAMP -> clusterTime = reader.readBytes(size.toInt()).toUnsigned()
+                    ID_TIMESTAMP -> {
+                        if (size !in 0..8) throw UnsupportedMediaException("Bad time")
+                        clusterTime = reader.readBytes(size.toInt()).toUnsigned()
+                    }
                     ID_SIMPLE_BLOCK, ID_BLOCK_GROUP -> {
                         val payload = try {
                             readWanted(reader, id, size, byNumber.keys)
@@ -94,7 +102,7 @@ internal class MatroskaFile private constructor(
                         }
                     }
                     else -> {
-                        if (size < 0) break
+                        if (size < 0 || size > segmentEnd - reader.position) break
                         reader.skip(size)
                     }
                 }
@@ -104,7 +112,9 @@ internal class MatroskaFile private constructor(
 
     /** The block, or null after skipping one that belongs to another track. */
     private fun readWanted(reader: SeekableReader, id: Long, size: Long, wanted: Set<Long>): ByteArray? {
-        if (size < 0 || size > MAX_BLOCK_BYTES) throw UnsupportedMediaException("Bad block size")
+        if (size < 0 || size > MAX_BLOCK_BYTES || size > segmentEnd - reader.position) {
+            throw UnsupportedMediaException("Bad block size")
+        }
         if (id == ID_BLOCK_GROUP || size < 8) return reader.readBytes(size.toInt())
         val head = reader.readBytes(8)
         if (EbmlCursor(head).readSize() !in wanted) {
@@ -186,7 +196,7 @@ internal class MatroskaFile private constructor(
         private const val ID_BLOCK = 0xA1L
         private const val ID_REFERENCE_BLOCK = 0xFBL
         private const val ID_BLOCK_DURATION = 0x9BL
-        private const val MAX_BLOCK_BYTES = 64L * 1024 * 1024
+        private const val MAX_BLOCK_BYTES = 32L * 1024 * 1024
         private const val MAX_HEADER_BYTES = 32L * 1024 * 1024
 
         fun isMatroska(head: ByteArray): Boolean =
@@ -233,7 +243,14 @@ internal class MatroskaFile private constructor(
             val scale = infoElements.firstOrNull { it.id == 0x2AD7B1L }?.data?.toUnsigned() ?: 1_000_000L
             val duration = infoElements.firstOrNull { it.id == 0x4489L }?.data?.toFloat() ?: 0.0
             return MatroskaFile(
-                tracks = tracks.elements().filter { it.id == 0xAEL }.map { parseTrack(it.data) },
+                // One track that cannot be read must not spoil the others.
+                tracks = tracks.elements().filter { it.id == 0xAEL }.mapNotNull { track ->
+                    try {
+                        parseTrack(track.data)
+                    } catch (_: UnsupportedMediaException) {
+                        null
+                    }
+                },
                 cues = parseCues(cues, scale, segmentStart),
                 durationUs = (duration * scale / 1_000).toLong(),
                 timestampScale = scale,
@@ -296,6 +313,7 @@ internal class MatroskaFile private constructor(
                 channels = audio.firstOrNull { it.id == 0x9FL }?.data?.toUnsigned()?.toInt() ?: 1,
                 strippedHeader = header,
                 zlib = zlib,
+                bitDepth = audio.firstOrNull { it.id == 0x6264L }?.data?.toUnsigned()?.toInt() ?: 0,
             )
         }
     }

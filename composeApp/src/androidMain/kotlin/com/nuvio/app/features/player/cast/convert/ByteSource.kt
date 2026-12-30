@@ -2,6 +2,7 @@ package com.nuvio.app.features.player.cast.convert
 
 import java.io.Closeable
 import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 
 /** A file of known length that can be read from any position. */
@@ -12,7 +13,9 @@ interface ByteSource {
 
 /** Reads forward and jumps by reopening the source, so that skipped parts are not downloaded. */
 internal class SeekableReader(private val source: ByteSource) : Closeable {
-    private var input: InputStream? = null
+    @Volatile private var input: InputStream? = null
+    @Volatile private var isAborted = false
+    @Volatile private var isClosed = false
     var position = 0L
         private set
     val length: Long get() = source.length
@@ -22,7 +25,7 @@ internal class SeekableReader(private val source: ByteSource) : Closeable {
         if (input != null && ahead in 0..MAX_READ_THROUGH) {
             skipByReading(ahead)
         } else if (input == null || ahead != 0L) {
-            close()
+            drop()
             position = target
         }
     }
@@ -48,12 +51,40 @@ internal class SeekableReader(private val source: ByteSource) : Closeable {
         return bytes
     }
 
-    override fun close() {
+    /** Lets go of the connection; the next read opens a new one. */
+    fun drop() {
         input?.let { runCatching { it.close() } }
         input = null
     }
 
-    private fun stream(): InputStream = input ?: source.open(position).buffered(256 * 1024).also { input = it }
+    /** From any thread: makes the reading going on fail, and all others until [allow]. */
+    fun abort() {
+        isAborted = true
+        input?.let { runCatching { it.close() } }
+    }
+
+    fun allow() {
+        isAborted = false
+    }
+
+    /** Like [abort], for good. */
+    override fun close() {
+        isClosed = true
+        drop()
+    }
+
+    private fun stream(): InputStream {
+        if (isAborted || isClosed) throw IOException("Reading was called off")
+        input?.let { return it }
+        val opened = source.open(position).buffered(256 * 1024)
+        input = opened
+        // Closing may have come in between, and would not have seen this one.
+        if (isAborted || isClosed) {
+            drop()
+            throw IOException("Reading was called off")
+        }
+        return opened
+    }
 
     private fun skipByReading(count: Long) {
         val buffer = ByteArray(minOf(count, 64 * 1024L).toInt())

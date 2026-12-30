@@ -33,6 +33,7 @@ import com.nuvio.app.features.player.SubtitleTrack
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import nuvio.composeapp.generated.resources.Res
+import nuvio.composeapp.generated.resources.cast_download_failed
 import nuvio.composeapp.generated.resources.cast_playing_on
 import nuvio.composeapp.generated.resources.cast_preparing
 import nuvio.composeapp.generated.resources.cast_reconnecting
@@ -70,6 +71,7 @@ internal actual fun CastPlayerSurface(
 ) {
     val connection by CastSessionManager.connection.collectAsStateWithLifecycle()
     val failed by CastSessionManager.failed.collectAsStateWithLifecycle()
+    val downloadFailed by CastSessionManager.downloadFailed.collectAsStateWithLifecycle()
     val reconnecting by CastSessionManager.reconnecting.collectAsStateWithLifecycle()
     val sleeping by CastSessionManager.sleeping.collectAsStateWithLifecycle()
     val preparing by CastSessionManager.preparing.collectAsStateWithLifecycle()
@@ -122,7 +124,9 @@ internal actual fun CastPlayerSurface(
             }
             if (failed) {
                 Text(
-                    text = stringResource(Res.string.cast_unsupported_stream),
+                    text = stringResource(
+                        if (downloadFailed) Res.string.cast_download_failed else Res.string.cast_unsupported_stream,
+                    ),
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color.White.copy(alpha = 0.75f),
                     textAlign = TextAlign.Center,

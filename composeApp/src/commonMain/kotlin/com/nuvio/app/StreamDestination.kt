@@ -58,6 +58,7 @@ import nuvio.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 import org.jetbrains.compose.resources.getString
 import androidx.compose.runtime.CompositionLocalProvider
+import com.nuvio.app.features.cloud.CloudLibraryContentType
 import com.nuvio.app.features.party.PartyRepository
 import com.nuvio.app.features.party.matches
 import com.nuvio.app.features.party.partyMediaKey
@@ -1041,7 +1042,9 @@ internal fun StreamDestination(
                     )
                 },
                 onBack = onBack,
-                onOpenEpisodes = launch.parentMetaId?.let { showId ->
+                onOpenEpisodes = launch.parentMetaId?.takeUnless {
+                    launch.parentMetaType.equals(CloudLibraryContentType, ignoreCase = true)
+                }?.let { showId ->
                     {
                         navController.openEpisodes(
                             from = route,

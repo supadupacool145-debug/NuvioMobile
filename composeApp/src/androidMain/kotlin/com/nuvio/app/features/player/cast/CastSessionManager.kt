@@ -32,15 +32,18 @@ import com.nuvio.app.features.player.PlayerPlaybackSnapshot
 import com.nuvio.app.features.player.SubtitleTrack
 import com.nuvio.app.features.player.cast.convert.HlsConverter
 import com.nuvio.app.features.player.cast.convert.MatroskaFile
+import com.nuvio.app.features.player.cast.convert.UnsupportedMediaException
+import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.HttpURLConnection
+import java.io.IOException
+import java.io.InputStream
 import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.URL
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -78,6 +81,10 @@ internal object CastSessionManager {
     private val mutableFailed = MutableStateFlow(false)
     /** The TV refused the current stream in every way it was offered. */
     val failed: StateFlow<Boolean> = mutableFailed.asStateFlow()
+
+    private val mutableDownloadFailed = MutableStateFlow(false)
+    /** [failed] because the phone could not get the film, rather than because of the TV. */
+    val downloadFailed: StateFlow<Boolean> = mutableDownloadFailed.asStateFlow()
 
     private val mutablePreparing = MutableStateFlow(false)
     /** The phone is still reading or converting before the TV can start. */
@@ -126,6 +133,14 @@ internal object CastSessionManager {
     val sleeping: StateFlow<Boolean> = mutableSleeping.asStateFlow()
     /** The current way of offering the film has played, so a later error is not about its format. */
     private var hasPlayed = false
+    /** The file is being looked into. What changes meanwhile is picked up afterwards. */
+    private var isPlanning = false
+    /** Where the film being loaded will start. */
+    private var loadPositionMs = 0L
+    private var downloadTries = 0
+    private var ticker: Job? = null
+    private var stalledSince = 0L
+    private var subtitleTries = 0
     private val recentDrops = ArrayDeque<Long>()
     private val recentBreaks = ArrayDeque<Long>()
 
@@ -134,6 +149,9 @@ internal object CastSessionManager {
     fun initialize(context: Context) {
         if (appContext != null) return
         appContext = context.applicationContext
+        // Pieces of films from a time when the app was closed or stopped in the middle of one.
+        val leftovers = File(context.applicationContext.cacheDir, "cast").listFiles().orEmpty()
+        if (leftovers.isNotEmpty()) scope.launch(Dispatchers.IO) { leftovers.forEach(File::deleteRecursively) }
         // Fails on phones without Google Play services, where casting is simply unavailable.
         runCatching {
             CastContext.getSharedInstance(context.applicationContext, Executors.newSingleThreadExecutor())
@@ -155,6 +173,7 @@ internal object CastSessionManager {
         subtitleUrl = subtitle
         attempt = 0
         details = ""
+        downloadTries = 0
         hasPlayed = false
         embeddedIndex = -1
         dropDeliveries()
@@ -173,19 +192,27 @@ internal object CastSessionManager {
         if (url == subtitleUrl || request == null) return
         subtitleUrl = url
         val remote = client ?: return
+        if (isPlanning) return
         val converter = playingConverter()
         if (converter != null) {
             // The running stream has places for these, so there is nothing to load again.
             scope.launch {
-                val name = url?.let { withContext(Dispatchers.IO) { fetchWebVtt(it) } }?.let(converter::addExternalSubtitle)
+                val text = url?.let { withContext(Dispatchers.IO) { fetchWebVtt(it) } }
                 if (subtitleUrl != url || playingConverter() !== converter) return@launch
+                val name = text?.let(converter::addExternalSubtitle)
+                // All places are taken, and the TV remembers what was in them until it loads anew.
+                if (text != null && name == null) return@launch load(currentPosition(), intent.wantsPlaying)
                 externalName = name
+                subtitleTries = 0
                 applySubtitle()
             }
             return
         }
-        load(remote.approximateStreamPosition.takeIf { it > 0L } ?: lastPositionMs, intent.wantsPlaying)
+        load(currentPosition(), intent.wantsPlaying)
     }
+
+    private fun currentPosition(): Long =
+        pendingSeekMs ?: client?.approximateStreamPosition?.takeIf { it > 0L && loadSettled } ?: lastPositionMs
 
     /** The text subtitles inside the film. */
     fun subtitleTracks(): List<SubtitleTrack> = playingConverter()?.subtitles.orEmpty().mapIndexed { index, track ->
@@ -202,6 +229,7 @@ internal object CastSessionManager {
     fun selectSubtitleTrack(index: Int) {
         if (playingConverter() == null) return
         embeddedIndex = index
+        subtitleTries = 0
         applySubtitle()
     }
 
@@ -223,7 +251,10 @@ internal object CastSessionManager {
         }
         appliedSubtitle = wanted
         Log.i(TAG, "Subtitles: $wanted, track ${target?.id} of ${texts.size}")
-        remote.setActiveMediaTracks((others + listOfNotNull(target?.id)).toLongArray())
+        remote.setActiveMediaTracks((others + listOfNotNull(target?.id)).toLongArray()).setResultCallback { result ->
+            // The next status from the TV brings another try.
+            if (!result.status.isSuccess && appliedSubtitle == wanted && ++subtitleTries <= 3) appliedSubtitle = Unapplied
+        }
     }
 
     private fun LongArray?.orEmptyIds(): List<Long> = this?.toList().orEmpty()
@@ -231,6 +262,14 @@ internal object CastSessionManager {
     fun resume() {
         intent.set(true)
         if (mutableSleeping.value) return wake()
+        if (mutableFailed.value) {
+            // Another try from the start, as links and downloads recover.
+            attempt = 0
+            details = ""
+            downloadTries = 0
+            dropDeliveries()
+            return load(lastPositionMs, true)
+        }
         // During a jump the TV starts by itself once the new place is ready.
         if (pendingSeekMs != null) return
         val remote = client ?: return
@@ -259,6 +298,18 @@ internal object CastSessionManager {
         val remote = client ?: return
         if (hasLetGo(remote)) {
             lastPositionMs = target
+            return
+        }
+        if (!loadSettled && request != null) {
+            // Still on its way to the TV, so it starts at the new place instead.
+            lastPositionMs = target
+            loadPositionMs = target
+            if (isPlanning) return
+            seekJob?.cancel()
+            seekJob = scope.launch {
+                delay(400)
+                load(target, intent.wantsPlaying)
+            }
             return
         }
         val delivery = (deliveries.getOrNull(attempt) as? Delivery.Converted)?.takeIf { loadSettled }
@@ -319,7 +370,7 @@ internal object CastSessionManager {
         if (mutableSleeping.value || mutableReconnecting.value) return seekTo(lastPositionMs + offsetMs)
         val remote = client ?: return
         val end = remote.streamDuration.takeIf { it > 0L } ?: Long.MAX_VALUE
-        seekTo(((pendingSeekMs ?: remote.approximateStreamPosition) + offsetMs).coerceIn(0L, end))
+        seekTo((currentPosition() + offsetMs).coerceIn(0L, end))
     }
 
     fun setSpeed(speed: Float) { client?.setPlaybackRate(speed.coerceIn(0.5f, 2f).toDouble()) }
@@ -328,9 +379,18 @@ internal object CastSessionManager {
     fun onPlayerClosed() {
         playerOpen = false
         cancelSeek()
-        if (mutableSleeping.value) return onDisconnected()
+        if (mutableSleeping.value) {
+            // Another episode may follow at once; without one there is nothing left to come back to.
+            scope.launch {
+                delay(1_500)
+                if (!playerOpen && mutableSleeping.value) onDisconnected()
+            }
+            return
+        }
         if (!isPhoneOnlySource(request?.sourceUrl)) return
         loadJob?.cancel()
+        isPlanning = false
+        mutablePreparing.value = false
         client?.stop()
         request = null
         dropDeliveries()
@@ -340,14 +400,13 @@ internal object CastSessionManager {
     fun snapshot(): PlayerPlaybackSnapshot {
         val remote = client
         val status = remote?.mediaStatus
-        if (mutableFailed.value) return PlayerPlaybackSnapshot(isLoading = false)
         val stopped = PlayerPlaybackSnapshot(
             isLoading = false,
             durationMs = lastDurationMs,
             positionMs = lastPositionMs,
             bufferedPositionMs = lastPositionMs,
         )
-        if (mutableSleeping.value) return stopped
+        if (mutableSleeping.value || mutableFailed.value) return stopped
         if (remote == null || !loadSettled) {
             return PlayerPlaybackSnapshot(positionMs = lastPositionMs, durationMs = lastDurationMs)
         }
@@ -368,7 +427,8 @@ internal object CastSessionManager {
             )
         }
         val position = if (ended && duration > 0L) duration else remote.approximateStreamPosition.coerceAtLeast(0L)
-        if (!idle) lastPositionMs = position
+        // A connection that just ended also says 0.
+        if (!idle && position > 0L) lastPositionMs = position
         val starting = settling && intent.wantsPlaying
         return PlayerPlaybackSnapshot(
             isLoading = (starting && !remote.isPlaying) || remote.isBuffering || remote.isLoadingNextItem ||
@@ -384,25 +444,37 @@ internal object CastSessionManager {
 
     private fun load(positionMs: Long, playWhenReady: Boolean) {
         val current = request ?: return
-        val subtitle = subtitleUrl
         val currentAttempt = attempt
+        loadPositionMs = positionMs
         cancelSeek()
         intent.set(playWhenReady)
         mutableFailed.value = false
         loadSettled = false
         externalName = null
         appliedSubtitle = null
+        subtitleTries = 0
+        stalledSince = 0L
+        isPlanning = false
         loadJob?.cancel()
         loadJob = scope.launch {
             mutablePreparing.value = true
             if (deliveries.isEmpty()) {
-                deliveries = withContext(Dispatchers.IO) {
-                    val planned = planDeliveries(current)
-                    // Nobody is waiting for the answer any more.
-                    if (!isActive) planned.forEach { (it as? Delivery.Converted)?.converter?.close() }
-                    planned
+                isPlanning = true
+                var planned = emptyList<Delivery>()
+                try {
+                    withContext(NonCancellable + Dispatchers.IO) { planned = planDeliveries(current) }
+                    deliveries = planned
+                    isPlanning = false
+                } finally {
+                    // An answer that nobody waits for any more still has to be closed.
+                    if (deliveries !== planned) {
+                        val unused = planned.firstNotNullOfOrNull { (it as? Delivery.Converted)?.converter }
+                        if (unused != null) scope.launch(Dispatchers.IO) { unused.close() }
+                    }
                 }
             }
+            val subtitle = subtitleUrl
+            val start = loadPositionMs
             val delivery = deliveries[currentAttempt]
             val throughPhone = delivery !is Delivery.Direct
             val contentType = delivery.contentType
@@ -417,17 +489,31 @@ internal object CastSessionManager {
                 is Delivery.Relayed -> server!!.addVideo(current.sourceUrl, current.headers, contentType)
                 is Delivery.Converted -> {
                     val ready = withContext(Dispatchers.IO) {
-                        runCatching { delivery.converter.prepare(positionMs, delivery.format) }
+                        runCatching { delivery.converter.prepare(start, delivery.format) }
                     }
                     ready.exceptionOrNull()?.let { error ->
                         Log.w(TAG, "Conversion failed", error)
-                        return@launch onRejected(positionMs, "conversion: ${error.message}")
+                        val reason = "conversion: ${error.message}"
+                        if (error is UnsupportedMediaException) {
+                            val next = delivery.converter.pastDamage(start)
+                            return@launch if (next > start) load(next, intent.wantsPlaying) else onRejected(start, reason)
+                        }
+                        // The download is the problem, and no other format would help with that.
+                        if (++downloadTries <= (if (hasPlayed) 6 else 1)) {
+                            delay(2_000)
+                            return@launch load(start, intent.wantsPlaying)
+                        }
+                        details += "\n$reason"
+                        return@launch fail(reason, isDownload = true)
                     }
+                    downloadTries = 0
+                    delivery.converter.clearExternalSubtitles()
                     externalName = vtt?.let(delivery.converter::addExternalSubtitle)
                     server!!.addConverted(delivery.converter, delivery.format)
                 }
             }
             val remote = client ?: return@launch
+            val connected = session
             loadedUrl = videoUrl
 
             val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
@@ -447,7 +533,7 @@ internal object CastSessionManager {
             }
             val load = MediaLoadRequestData.Builder()
                 .setAutoplay(intent.wantsPlaying)
-                .setCurrentTime(positionMs.coerceAtLeast(0L))
+                .setCurrentTime(start.coerceAtLeast(0L))
             if (vtt != null && server != null && delivery !is Delivery.Converted) {
                 media.setMediaTracks(
                     listOf(
@@ -471,9 +557,11 @@ internal object CastSessionManager {
                         loadSettled = true
                         applySubtitle()
                     }
+                    // Not an answer about the film: the TV is gone, and it is loaded again once it is back.
+                    session !== connected || mutableReconnecting.value || mutableSleeping.value -> Unit
                     // Replaced by a newer load.
                     result.status.isCanceled || result.status.statusCode == ReplacedStatus -> Unit
-                    else -> onRejected(positionMs, "status ${result.status.statusCode}")
+                    else -> onRejected(start, "status ${result.status.statusCode}")
                 }
             }
         }
@@ -530,7 +618,7 @@ internal object CastSessionManager {
                 details = "Not MKV (${head.joinToString("") { "%02x".format(it) }}), named $named"
                 plain
             }
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
             Log.w(TAG, "Could not look inside the file", error)
             details = "Could not convert: ${error.message}"
             plain
@@ -544,17 +632,21 @@ internal object CastSessionManager {
         if (old.isNotEmpty()) scope.launch(Dispatchers.IO) { old.forEach(HlsConverter::close) }
     }
 
-    private fun fail(reason: String) {
+    private fun fail(reason: String, isDownload: Boolean = false) {
+        mutableDownloadFailed.value = isDownload
         Log.w(TAG, "The TV did not accept the stream: $reason")
         loadSettled = true
         mutablePreparing.value = false
         mutableFailed.value = true
+        usesRelay = false
+        updateLocks()
     }
 
     private fun onConnected(connected: CastSession) {
         session?.remoteMediaClient?.unregisterCallback(MediaCallback)
         session = connected
         connected.remoteMediaClient?.registerCallback(MediaCallback)
+        watch()
         mutableConnection.value = CastConnection(true, connected.castDevice?.friendlyName)
         routeId = appContext?.let { MediaRouter.getInstance(it).selectedRoute.id }
         if (reconnectJob != null || mutableSleeping.value) {
@@ -589,6 +681,8 @@ internal object CastSessionManager {
     private fun onEnded(error: Int) {
         if (reconnectJob != null) return
         if (error == CastStatusCodes.SUCCESS || request == null) return onDisconnected()
+        // The player screen may be closed, so nobody else kept track lately.
+        snapshot()
         // A jump that was under way is where to go on from.
         pendingSeekMs?.let { lastPositionMs = it }
         val next = afterDrop(intent.wantsPlaying, playerOpen) {
@@ -666,9 +760,42 @@ internal object CastSessionManager {
         if (!hasPlayed || !recentBreaks.allow(8)) {
             return onRejected(lastPositionMs, "playback error")
         }
-        Log.w(TAG, "Playback broke at $lastPositionMs, going on")
+        val place = pendingSeekMs ?: lastPositionMs
+        val next = (deliveries.getOrNull(attempt) as? Delivery.Converted)?.converter?.pastDamage(place) ?: place
+        Log.w(TAG, "Playback broke at $place, going on at $next")
         loadSettled = false
-        load(lastPositionMs, true)
+        load(next, true)
+    }
+
+    /** Follows the TV also while no player is open, and gets it going again when it hangs. */
+    private fun watch() {
+        ticker?.cancel()
+        ticker = scope.launch {
+            while (isActive) {
+                delay(2_000)
+                snapshot()
+                if (loadSettled) applySubtitle()
+                if (isHanging()) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (stalledSince == 0L) stalledSince = now
+                    if (now - stalledSince > HangLimitMs) {
+                        stalledSince = 0L
+                        Log.w(TAG, "The TV hangs with everything it needs")
+                        onPlaybackBroke()
+                    }
+                } else {
+                    stalledSince = 0L
+                }
+            }
+        }
+    }
+
+    /** Waiting, although the phone has the next pieces ready. A slow download does not count. */
+    private fun isHanging(): Boolean {
+        val converted = (deliveries.getOrNull(attempt) as? Delivery.Converted)?.takeIf { loadSettled } ?: return false
+        val remote = client ?: return false
+        if (mutableFailed.value || !intent.wantsPlaying || pendingSeekMs != null || !remote.isBuffering) return false
+        return converted.converter.isReady(remote.approximateStreamPosition, converted.format)
     }
 
     /** Counts events of the last ten minutes; false when there were already [limit]. */
@@ -683,6 +810,9 @@ internal object CastSessionManager {
     private fun onDisconnected() {
         reconnectJob?.cancel()
         reconnectJob = null
+        ticker?.cancel()
+        ticker = null
+        isPlanning = false
         cancelSeek()
         mutableReconnecting.value = false
         mutableSleeping.value = false
@@ -739,7 +869,7 @@ internal object CastSessionManager {
     /** A server on the current Wi-Fi address; replaced when the phone changed networks. */
     private fun relayServer(): CastRelayServer? = synchronized(this) {
         val address = localNetworkAddress() ?: return null
-        relay?.takeIf { it.host == address.hostAddress }?.let { return it }
+        relay?.takeIf { it.host == address.hostAddress && it.isAlive }?.let { return it }
         relay?.close()
         relay = runCatching { CastRelayServer(address) }
             .onFailure { Log.w(TAG, "Could not start the relay", it) }
@@ -802,18 +932,33 @@ internal object CastSessionManager {
         edgeColor = Color.BLACK
     }
 
+    private fun readSubtitle(input: InputStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) return out.toByteArray()
+            out.write(buffer, 0, read)
+            if (out.size() > 10 * 1024 * 1024) throw IOException("Too large for subtitles")
+        }
+    }
+
     private fun fetchWebVtt(url: String): String? = runCatching {
-        val connection = URL(url).openConnection()
-        connection.connectTimeout = 10_000
-        connection.readTimeout = 15_000
+        localFile(url)?.let { return@runCatching subtitlesToWebVtt(it.inputStream().use(::readSubtitle)) }
+        // Many subtitle links forward from http to https, which the plain connection would not follow.
+        val connection = openFollowingRedirects(url, emptyMap(), null)
         try {
-            subtitlesToWebVtt(connection.getInputStream().use { it.readBytes() })
+            if (connection.responseCode != 200) throw IOException("Status ${connection.responseCode}")
+            subtitlesToWebVtt(connection.inputStream.use(::readSubtitle))
         } finally {
-            (connection as? HttpURLConnection)?.disconnect()
+            connection.disconnect()
         }
     }.onFailure { Log.w(TAG, "Could not read the subtitles", it) }.getOrNull()
 
     private const val ReplacedStatus = 2103
+    private const val HangLimitMs = 45_000L
+    /** No track is called this, so that the wanted one counts as not yet chosen. */
+    private const val Unapplied = "\u0000"
     private val NetworkErrors = setOf(
         CastStatusCodes.NETWORK_ERROR,
         CastStatusCodes.TIMEOUT,

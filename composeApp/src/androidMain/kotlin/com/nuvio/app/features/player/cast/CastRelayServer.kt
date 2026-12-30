@@ -1,5 +1,6 @@
 package com.nuvio.app.features.player.cast
 
+import android.util.Log
 import com.nuvio.app.features.player.cast.convert.HlsConverter
 import java.io.BufferedOutputStream
 import java.io.File
@@ -31,6 +32,7 @@ internal class CastRelayServer(private val address: InetAddress) {
     private val sockets = ConcurrentHashMap.newKeySet<Socket>()
     private val server = ServerSocket(0, 16, address)
 
+    val isAlive: Boolean get() = !server.isClosed
     val host: String get() = address.hostAddress.orEmpty()
 
     init {
@@ -39,7 +41,10 @@ internal class CastRelayServer(private val address: InetAddress) {
                 val socket = try {
                     server.accept()
                 } catch (_: IOException) {
-                    break
+                    // Anything but closing passes, such as the phone being short of connections for a moment.
+                    if (server.isClosed) break
+                    Thread.sleep(200)
+                    continue
                 }
                 sockets += socket
                 thread(name = "cast-relay-client", isDaemon = true) {
@@ -47,6 +52,9 @@ internal class CastRelayServer(private val address: InetAddress) {
                         socket.use(::handle)
                     } catch (_: IOException) {
                         // The TV closes connections whenever it seeks.
+                    } catch (error: Throwable) {
+                        // One odd request, or too little memory for one, must not take the app down.
+                        Log.w("NuvioCast", "Request failed", error)
                     } finally {
                         sockets -= socket
                     }
@@ -115,6 +123,15 @@ internal class CastRelayServer(private val address: InetAddress) {
 
     private fun serveConverted(converter: HlsConverter, name: String, method: String, output: OutputStream) {
         val format = name.substringAfterLast('.')
+        if (format == "ts" || format == "m4s") {
+            val piece = try {
+                converter.segment(name.substringBefore('.').toIntOrNull() ?: -1, format)
+            } catch (_: Exception) {
+                // The player asks again, by when a slow download may have caught up.
+                return output.writeHead(503, "Not Ready", mapOf("Content-Length" to "0"))
+            }
+            return serveSegment(piece, format, method, output)
+        }
         val body: Pair<String, ByteArray> = try {
             when {
                 name.startsWith("master-") -> PLAYLIST_TYPE to
@@ -129,17 +146,27 @@ internal class CastRelayServer(private val address: InetAddress) {
                 }
                 format == "m3u8" -> PLAYLIST_TYPE to converter.mediaPlaylist(name.removeSuffix(".m3u8")).toByteArray()
                 name == "init.mp4" -> "video/mp4" to converter.initSegment()
-                else -> {
-                    val index = name.substringBefore('.').toIntOrNull() ?: -1
-                    (if (format == "ts") "video/mp2t" else "video/mp4") to converter.segment(index, format).readBytes()
-                }
+                else -> return output.writeHead(404, "Not Found", mapOf("Content-Length" to "0"))
             }
         } catch (_: Exception) {
-            // The player asks again, by when a slow download may have caught up.
             return output.writeHead(503, "Not Ready", mapOf("Content-Length" to "0"))
         }
         output.writeHead(200, "OK", mapOf("Content-Type" to body.first, "Content-Length" to "${body.second.size}"))
         if (method == "GET") output.write(body.second)
+    }
+
+    private fun serveSegment(file: File, format: String, method: String, output: OutputStream) {
+        // Straight from storage: a piece of a 4K film can be tens of megabytes.
+        val input = try {
+            file.inputStream()
+        } catch (_: IOException) {
+            return output.writeHead(503, "Not Ready", mapOf("Content-Length" to "0"))
+        }
+        input.use {
+            val type = if (format == "ts") "video/mp2t" else "video/mp4"
+            output.writeHead(200, "OK", mapOf("Content-Type" to type, "Content-Length" to "${it.channel.size()}"))
+            if (method == "GET") it.copyTo(output, 64 * 1024)
+        }
     }
 
     private fun serveFile(entry: Entry.LocalFile, method: String, range: String?, output: OutputStream) {
