@@ -8,7 +8,6 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.os.SystemClock
-import android.util.Log
 import android.widget.Toast
 import androidx.mediarouter.media.MediaRouteSelector
 import androidx.mediarouter.media.MediaRouter
@@ -24,6 +23,7 @@ import com.google.android.gms.cast.MediaStatus
 import com.google.android.gms.cast.MediaTrack
 import com.google.android.gms.cast.TextTrackStyle
 import com.google.android.gms.cast.framework.CastContext
+import com.google.android.gms.cast.framework.CastReasonCodes
 import com.google.android.gms.cast.framework.CastSession
 import com.google.android.gms.cast.framework.SessionManagerListener
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
@@ -53,7 +53,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private const val TAG = "NuvioCast"
 private const val SubtitleTrackId = 1L
 
 /** One way to offer a stream to the TV. */
@@ -151,6 +150,9 @@ internal object CastSessionManager {
     private var stalledSince = 0L
     private var subtitleTries = 0
     private val recentDrops = ArrayDeque<Long>()
+    /** Times when the TV's own cast app closed, as opposed to the connection. */
+    private val recentClosings = ArrayDeque<Long>()
+    private var ticks = 0
     private val recentBreaks = ArrayDeque<Long>()
 
     private val client: RemoteMediaClient? get() = session?.remoteMediaClient
@@ -158,6 +160,7 @@ internal object CastSessionManager {
     fun initialize(context: Context) {
         if (appContext != null) return
         appContext = context.applicationContext
+        CastLog.initialize(context.applicationContext.filesDir)
         // Pieces of films from a time when the app was closed or stopped in the middle of one.
         val leftovers = File(context.applicationContext.cacheDir, "cast").listFiles().orEmpty()
         if (leftovers.isNotEmpty()) scope.launch(Dispatchers.IO) { leftovers.forEach(File::deleteRecursively) }
@@ -168,8 +171,8 @@ internal object CastSessionManager {
                     castContext.sessionManager.addSessionManagerListener(SessionListener, CastSession::class.java)
                     castContext.sessionManager.currentCastSession?.takeIf { it.isConnected }?.let(::onConnected)
                 }
-                .addOnFailureListener { Log.w(TAG, "Cast is unavailable", it) }
-        }.onFailure { Log.w(TAG, "Cast is unavailable", it) }
+                .addOnFailureListener { CastLog.add("Cast is unavailable", it) }
+        }.onFailure { CastLog.add("Cast is unavailable", it) }
     }
 
     fun play(next: CastRequest, subtitle: String?, playWhenReady: Boolean) {
@@ -260,7 +263,7 @@ internal object CastSessionManager {
             texts.firstOrNull { it.name == name } ?: texts.getOrNull(position).takeIf { position >= 0 } ?: return
         }
         appliedSubtitle = wanted
-        Log.i(TAG, "Subtitles: $wanted, track ${target?.id} of ${texts.size}")
+        CastLog.add("Subtitles: $wanted, track ${target?.id} of ${texts.size}")
         remote.setActiveMediaTracks((others + listOfNotNull(target?.id)).toLongArray()).setResultCallback { result ->
             // The next status from the TV brings another try.
             if (!result.status.isSuccess && appliedSubtitle == wanted && ++subtitleTries <= 3) appliedSubtitle = Unapplied
@@ -344,7 +347,7 @@ internal object CastSessionManager {
                 while (SystemClock.elapsedRealtime() < deadline) {
                     val ready = withContext(Dispatchers.IO) {
                         runCatching { delivery.converter.prepare(target, delivery.format) }
-                            .onFailure { Log.i(TAG, "Jump not ready: ${it.message}") }
+                            .onFailure { CastLog.add("Jump not ready: ${it.message}") }
                             .isSuccess
                     }
                     if (ready) break
@@ -512,7 +515,7 @@ internal object CastSessionManager {
                         runCatching { delivery.converter.prepare(start, delivery.format) }
                     }
                     ready.exceptionOrNull()?.let { error ->
-                        Log.w(TAG, "Conversion failed", error)
+                        CastLog.add("Conversion failed", error)
                         val reason = "conversion: ${error.message}"
                         if (error is UnsupportedMediaException) {
                             val next = delivery.converter.pastDamage(start)
@@ -570,7 +573,7 @@ internal object CastSessionManager {
                 load.setActiveTrackIds(longArrayOf(SubtitleTrackId))
             }
             mutablePreparing.value = false
-            Log.i(TAG, "Loading attempt=$currentAttempt type=$contentType relay=$throughPhone subtitles=${vtt != null}")
+            CastLog.add("Loading attempt=$currentAttempt type=$contentType relay=$throughPhone subtitles=${vtt != null}")
             remote.load(load.setMediaInfo(media.build()).build()).setResultCallback { result ->
                 if (request !== current || attempt != currentAttempt || subtitleUrl != subtitle) return@setResultCallback
                 when {
@@ -600,7 +603,7 @@ internal object CastSessionManager {
         }
         details += "\n$name: $reason"
         if (attempt < deliveries.lastIndex) {
-            Log.i(TAG, "$name was refused: $reason")
+            CastLog.add("$name was refused: $reason")
             attempt++
             hasPlayed = false
             load(positionMs, intent.wantsPlaying)
@@ -631,7 +634,7 @@ internal object CastSessionManager {
                 val folder = File(context.cacheDir, "cast/${System.nanoTime()}")
                 val converter = HlsConverter(source, folder, current.audioLanguages, CastAudioTranscoder::create)
                 details = "MKV ${converter.description}"
-                Log.i(TAG, details)
+                CastLog.add(details)
                 buildList {
                     if (converter.canUseTs) add(Delivery.Converted(converter, "ts"))
                     add(Delivery.Converted(converter, "m4s"))
@@ -642,7 +645,7 @@ internal object CastSessionManager {
                 plain
             }
         } catch (error: Throwable) {
-            Log.w(TAG, "Could not look inside the file", error)
+            CastLog.add("Could not look inside the file", error)
             details = "Could not convert: ${error.message}"
             plain
         }
@@ -657,7 +660,7 @@ internal object CastSessionManager {
 
     private fun fail(reason: String, isDownload: Boolean = false) {
         mutableDownloadFailed.value = isDownload
-        Log.w(TAG, "The TV did not accept the stream: $reason")
+        CastLog.add("The TV did not accept the stream: $reason")
         loadSettled = true
         mutablePreparing.value = false
         mutableFailed.value = true
@@ -672,6 +675,7 @@ internal object CastSessionManager {
         watch()
         mutableConnection.value = CastConnection(true, connected.castDevice?.friendlyName)
         routeId = appContext?.let { MediaRouter.getInstance(it).selectedRoute.id }
+        CastLog.add("Connected")
         if (reconnectJob != null || mutableSleeping.value) {
             reconnectJob?.cancel()
             reconnectJob = null
@@ -709,10 +713,10 @@ internal object CastSessionManager {
         // A jump that was under way is where to go on from.
         pendingSeekMs?.let { lastPositionMs = it }
         val next = afterDrop(intent.wantsPlaying, playerOpen) {
-            // Other reasons include someone choosing another app on the TV, so ask for it back only once.
-            recentDrops.allow(if (error in NetworkErrors) 6 else 1)
+            // When it was the TV's app, someone may have chosen another one there, so do not insist for long.
+            if (isConnectionTrouble(error)) recentDrops.allow(10) else recentClosings.allow(3)
         }
-        Log.w(TAG, "The TV dropped out: ${describe(error)}, $next")
+        CastLog.add("The TV dropped out: ${describe(error)}, $next. ${conditions()}")
         if (next == AfterDrop.Leave) return giveUp(error)
         session?.remoteMediaClient?.unregisterCallback(MediaCallback)
         session = null
@@ -727,7 +731,7 @@ internal object CastSessionManager {
             usesRelay = false
             updateLocks()
         } else {
-            callBack(error, firstWaitMs = 3_000)
+            callBack(error, firstWaitMs = 1_500)
         }
     }
 
@@ -751,7 +755,7 @@ internal object CastSessionManager {
                 repeat(8) { round ->
                     delay(if (round == 0) firstWaitMs else 3_000)
                     router.routes.firstOrNull { it.id == routeId && it.isEnabled }?.let { route ->
-                        Log.i(TAG, "Calling the TV back")
+                        CastLog.add("Calling the TV back")
                         router.selectRoute(route)
                         delay(9_000)
                     }
@@ -763,7 +767,25 @@ internal object CastSessionManager {
         }
     }
 
+    /** Everything around a dropout that could explain it. */
+    private fun conditions(): String {
+        val converted = deliveries.getOrNull(attempt) as? Delivery.Converted
+        val ready = converted?.converter?.readyAheadMs(lastPositionMs, converted.format)
+        return "At ${lastPositionMs / 1_000} s, ready ahead ${if (ready == Long.MAX_VALUE) "all" else ready?.div(1_000)} s, " +
+            "holding $isHolding, jumping ${pendingSeekMs != null}, ${appContext?.let(::phoneState)}"
+    }
+
+    /** The TV or the Wi-Fi was out of reach for a moment, and nobody meant it. */
+    private fun isConnectionTrouble(error: Int): Boolean {
+        if (error in NetworkErrors) return true
+        val reason = runCatching {
+            appContext?.let { CastContext.getSharedInstance(it).getCastReasonCodeForCastStatusCode(error) }
+        }.getOrNull()
+        return reason in ConnectionReasons
+    }
+
     private fun giveUp(error: Int) {
+        CastLog.add("Gave up on the TV: ${describe(error)}")
         onDisconnected()
         appContext?.let { Toast.makeText(it, "The TV disconnected (${describe(error)})", Toast.LENGTH_LONG).show() }
     }
@@ -785,7 +807,7 @@ internal object CastSessionManager {
         }
         val place = pendingSeekMs ?: lastPositionMs
         val next = (deliveries.getOrNull(attempt) as? Delivery.Converted)?.converter?.pastDamage(place) ?: place
-        Log.w(TAG, "Playback broke at $place, going on at $next")
+        CastLog.add("Playback broke at $place, going on at $next")
         loadSettled = false
         load(next, true)
     }
@@ -797,6 +819,8 @@ internal object CastSessionManager {
             while (isActive) {
                 delay(2_000)
                 snapshot()
+                // Once a minute, to see afterwards what it was like before a dropout.
+                if (++ticks % 30 == 0) CastLog.add(conditions())
                 if (loadSettled) applySubtitle()
                 (deliveries.getOrNull(attempt) as? Delivery.Converted)?.takeIf { loadSettled && !mutableFailed.value }
                     ?.let { it.converter.fill(it.format) }
@@ -806,7 +830,7 @@ internal object CastSessionManager {
                     if (stalledSince == 0L) stalledSince = now
                     if (now - stalledSince > HangLimitMs) {
                         stalledSince = 0L
-                        Log.w(TAG, "The TV hangs with everything it needs")
+                        CastLog.add("The TV hangs with everything it needs")
                         onPlaybackBroke()
                     }
                 } else {
@@ -829,7 +853,7 @@ internal object CastSessionManager {
         val remote = client ?: return
         val delivery = deliveries.getOrNull(attempt) as? Delivery.Converted ?: return
         val position = remote.approximateStreamPosition.takeIf { it > 0L } ?: lastPositionMs
-        Log.i(TAG, "The download is behind at $position, loading ahead")
+        CastLog.add("The download is behind at $position, loading ahead")
         isHolding = true
         remote.pause()
         holdJob = scope.launch {
@@ -960,7 +984,7 @@ internal object CastSessionManager {
         override fun onSessionEnding(session: CastSession) = Unit
         override fun onSessionResuming(session: CastSession, sessionId: String) = Unit
         override fun onSessionResumeFailed(session: CastSession, error: Int) = onEnded(error)
-        override fun onSessionSuspended(session: CastSession, reason: Int) = Unit
+        override fun onSessionSuspended(session: CastSession, reason: Int) = CastLog.add("Connection interrupted ($reason). ${conditions()}")
     }
 
     /** A server on the current Wi-Fi address; replaced when the phone changed networks. */
@@ -969,7 +993,7 @@ internal object CastSessionManager {
         relay?.takeIf { it.host == address.hostAddress && it.isAlive }?.let { return it }
         relay?.close()
         relay = runCatching { CastRelayServer(address) }
-            .onFailure { Log.w(TAG, "Could not start the relay", it) }
+            .onFailure { CastLog.add("Could not start the relay", it) }
             .getOrNull()
         relay
     }
@@ -1018,7 +1042,7 @@ internal object CastSessionManager {
         runCatching {
             wake.acquire(6 * 60 * 60 * 1_000L)
             wifi.acquire()
-        }.onFailure { Log.w(TAG, "Could not keep the phone awake", it) }
+        }.onFailure { CastLog.add("Could not keep the phone awake", it) }
     }
 
     /** White with a dark edge, readable on any picture without a box behind it. */
@@ -1050,7 +1074,7 @@ internal object CastSessionManager {
         } finally {
             connection.disconnect()
         }
-    }.onFailure { Log.w(TAG, "Could not read the subtitles", it) }.getOrNull()
+    }.onFailure { CastLog.add("Could not read the subtitles", it) }.getOrNull()
 
     private const val ReplacedStatus = 2103
     private const val HangLimitMs = 45_000L
@@ -1058,6 +1082,13 @@ internal object CastSessionManager {
     private const val SlowHeadStartMs = 60_000L
     /** No track is called this, so that the wanted one counts as not yet chosen. */
     private const val Unapplied = "\u0000"
+    private val ConnectionReasons = setOf(
+        CastReasonCodes.SESSION_START_FAILED,
+        CastReasonCodes.SESSION_RESUME_FAILED,
+        CastReasonCodes.CAST_SOCKET_ERROR,
+        CastReasonCodes.CAST_TIMEOUT,
+        CastReasonCodes.NETWORK_ERROR,
+    )
     private val NetworkErrors = setOf(
         CastStatusCodes.NETWORK_ERROR,
         CastStatusCodes.TIMEOUT,

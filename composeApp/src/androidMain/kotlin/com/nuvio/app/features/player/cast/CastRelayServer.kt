@@ -1,6 +1,5 @@
 package com.nuvio.app.features.player.cast
 
-import android.util.Log
 import com.nuvio.app.features.player.cast.convert.HlsConverter
 import java.io.BufferedOutputStream
 import java.io.File
@@ -54,7 +53,7 @@ internal class CastRelayServer(private val address: InetAddress) {
                         // The TV closes connections whenever it seeks.
                     } catch (error: Throwable) {
                         // One odd request, or too little memory for one, must not take the app down.
-                        Log.w("NuvioCast", "Request failed", error)
+                        CastLog.add("Request failed", error)
                     } finally {
                         sockets -= socket
                     }

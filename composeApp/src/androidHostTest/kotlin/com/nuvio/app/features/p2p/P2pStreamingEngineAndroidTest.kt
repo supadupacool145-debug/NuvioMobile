@@ -34,6 +34,17 @@ class P2pStreamingEngineAndroidTest {
             memoryStorageCapacityBytes = MinP2pMemoryStorageBytes,
         )
 
+        val casting = buildNuvioEngineConfig(
+            stateDirectory = stateDirectory,
+            cacheDirectory = cacheDirectory,
+            uploadEnabled = true,
+            torrentProfile = P2pTorrentProfile.BALANCED,
+            cacheSize = P2pCacheSize.GB_5,
+            memoryStorageCapacityBytes = MinP2pMemoryStorageBytes,
+            isUploadLimited = true,
+        )
+        assertEquals(NuvioUploadMode.Limited, casting.uploadMode)
+        assertEquals(64L * 1024, casting.uploadLimitBytesPerSecond)
         assertEquals(0, uploading.streamInactivityTimeoutMilliseconds)
         assertEquals(NuvioUploadMode.Unlimited, uploading.uploadMode)
         assertEquals(NuvioTorrentProfile.Fast, uploading.torrentProfile)

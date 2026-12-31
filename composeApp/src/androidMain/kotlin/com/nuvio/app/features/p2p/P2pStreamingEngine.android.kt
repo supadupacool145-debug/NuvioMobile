@@ -14,6 +14,7 @@ import com.nuvio.engine.NuvioStorageMode
 import com.nuvio.engine.NuvioStream
 import com.nuvio.engine.NuvioStreamMode
 import com.nuvio.engine.NuvioTorrentProfile
+import com.nuvio.app.features.player.cast.PlatformCast
 import com.nuvio.engine.NuvioUploadMode
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
@@ -39,6 +40,8 @@ import kotlinx.coroutines.withContext
 
 private const val TAG = "P2pStreamingEngine"
 private const val DIAGNOSTIC_TAG = "NuvioP2PDiag"
+/** While casting the same Wi-Fi also carries the film to the TV, so other people's downloads get little. */
+private const val CastingUploadBytesPerSecond = 64L * 1024
 private const val DIAGNOSTIC_SAMPLE_INTERVAL_MS = 1_000L
 
 internal fun buildNuvioEngineConfig(
@@ -48,6 +51,7 @@ internal fun buildNuvioEngineConfig(
     torrentProfile: P2pTorrentProfile,
     cacheSize: P2pCacheSize,
     memoryStorageCapacityBytes: Long,
+    isUploadLimited: Boolean = false,
 ): NuvioEngineConfig = NuvioEngineConfig(
     dataDirectory = stateDirectory,
     cacheDirectory = cacheDirectory,
@@ -63,11 +67,12 @@ internal fun buildNuvioEngineConfig(
         P2pTorrentProfile.BALANCED -> NuvioTorrentProfile.Balanced
         P2pTorrentProfile.FAST -> NuvioTorrentProfile.Fast
     },
-    uploadMode = if (uploadEnabled) {
-        NuvioUploadMode.Unlimited
-    } else {
-        NuvioUploadMode.Disabled
+    uploadMode = when {
+        !uploadEnabled -> NuvioUploadMode.Disabled
+        isUploadLimited -> NuvioUploadMode.Limited
+        else -> NuvioUploadMode.Unlimited
     },
+    uploadLimitBytesPerSecond = if (uploadEnabled && isUploadLimited) CastingUploadBytesPerSecond else 0L,
     streamInactivityTimeoutMilliseconds = 0,
 )
 
@@ -138,6 +143,7 @@ actual object P2pStreamingEngine {
         val uploadEnabled: Boolean,
         val torrentProfile: P2pTorrentProfile,
         val cacheSize: P2pCacheSize,
+        val isUploadLimited: Boolean,
     )
 
     private data class DetachedStream(
@@ -168,6 +174,9 @@ actual object P2pStreamingEngine {
     private val knownTorrentIds = mutableSetOf<String>()
     private val downloadStreamIds = mutableSetOf<String>()
     private var diagnosticRequestSequence = 0L
+    /** Only changes when a film starts, as another value needs a new engine. */
+    @Volatile
+    private var isUploadLimited = false
 
     fun initialize(context: Context) {
         appContext = context.applicationContext
@@ -283,6 +292,7 @@ actual object P2pStreamingEngine {
                 "requestTrackers=${request.trackers.size}",
         )
         stopStreamNow(shutdownEngine = false)
+        isUploadLimited = PlatformCast.connection.value.connected
         logPhase(requestSequence, startedAtMs, phase.get())
         val generation = beginStreamGeneration()
 
@@ -553,6 +563,7 @@ actual object P2pStreamingEngine {
             uploadEnabled = settings.enableUpload,
             torrentProfile = settings.torrentProfile,
             cacheSize = settings.cacheSize,
+            isUploadLimited = isUploadLimited,
         )
         engine?.takeIf {
             engineConfigurationKey == configurationKey || synchronized(lifecycleLock) { downloadStreamIds.isNotEmpty() }
@@ -588,6 +599,7 @@ actual object P2pStreamingEngine {
                 torrentProfile = configurationKey.torrentProfile,
                 cacheSize = configurationKey.cacheSize,
                 memoryStorageCapacityBytes = memoryStorageCapacityBytes(context),
+                isUploadLimited = configurationKey.isUploadLimited,
             )
         ).also { created ->
             engine = created

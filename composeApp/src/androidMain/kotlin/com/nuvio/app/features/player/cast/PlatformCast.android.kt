@@ -1,5 +1,10 @@
 package com.nuvio.app.features.player.cast
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.os.SystemClock
 import android.view.ContextThemeWrapper
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -15,11 +20,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -31,7 +39,9 @@ import com.nuvio.app.features.player.PlayerEngineController
 import com.nuvio.app.features.player.PlayerPlaybackSnapshot
 import com.nuvio.app.features.player.SubtitleTrack
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.cast_download_failed
 import nuvio.composeapp.generated.resources.cast_loading_ahead
@@ -56,6 +66,13 @@ internal actual fun PlatformCastButton(modifier: Modifier) {
             val themed = ContextThemeWrapper(context, androidx.appcompat.R.style.Theme_AppCompat_NoActionBar)
             MediaRouteButton(themed).also { button ->
                 runCatching { CastButtonFactory.setUpMediaRouteButton(context.applicationContext, button) }
+                // Holding the button shares what happened lately, to find out why a TV dropped out.
+                button.setOnLongClickListener {
+                    val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, CastLog.recent())
+                    runCatching {
+                        context.startActivity(Intent.createChooser(share, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }.isSuccess
+                }
             }
         },
     )
@@ -80,13 +97,18 @@ internal actual fun CastPlayerSurface(
     val latestOnControllerReady by rememberUpdatedState(onControllerReady)
     val latestOnSnapshot by rememberUpdatedState(onSnapshot)
     val controller = remember { CastPlayerController() }
+    var isRunning by remember { mutableStateOf(false) }
+    // With the screen off, Android slows the Wi-Fi down, and the TV loses the phone.
+    KeepScreenAwake(isRunning && !sleeping && !failed)
 
     LaunchedEffect(request.sourceUrl, request.headers) {
         CastSessionManager.play(request, subtitleUrl, playWhenReady)
         while (CastSessionManager.connection.value.connected) {
             // Repeated because the player drops its controller whenever it resets a source.
             latestOnControllerReady(controller)
-            latestOnSnapshot(CastSessionManager.snapshot())
+            val snapshot = CastSessionManager.snapshot()
+            isRunning = snapshot.isPlaying || snapshot.isLoading
+            latestOnSnapshot(snapshot)
             delay(500)
         }
     }
@@ -142,6 +164,49 @@ internal actual fun CastPlayerSurface(
                 )
             }
         }
+    }
+}
+
+/** On, but dark after a minute without a touch, to spare the battery. */
+@Composable
+private fun KeepScreenAwake(isAwake: Boolean) {
+    val view = LocalView.current
+    val lastTouch by CastScreen.lastTouch.collectAsStateWithLifecycle()
+    DisposableEffect(view, isAwake) {
+        view.keepScreenOn = isAwake
+        onDispose { view.keepScreenOn = false }
+    }
+    DisposableEffect(view, isAwake, lastTouch) {
+        val window = view.context.findActivity()?.window
+        var before: Float? = null
+        val dim = Runnable {
+            window?.attributes = window?.attributes?.apply {
+                before = screenBrightness
+                screenBrightness = 0.01f
+            }
+        }
+        if (isAwake) view.postDelayed(dim, 60_000)
+        onDispose {
+            view.removeCallbacks(dim)
+            before?.let { value -> window?.attributes = window?.attributes?.apply { screenBrightness = value } }
+        }
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+/** Told by the activity, as touches do not reach the casting screen below the controls. */
+object CastScreen {
+    private val mutableLastTouch = MutableStateFlow(0L)
+    val lastTouch: StateFlow<Long> = mutableLastTouch.asStateFlow()
+
+    fun onTouch() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - mutableLastTouch.value > 500) mutableLastTouch.value = now
     }
 }
 

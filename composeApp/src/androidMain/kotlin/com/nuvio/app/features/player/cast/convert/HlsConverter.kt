@@ -67,6 +67,7 @@ class HlsConverter private constructor(
     @Volatile private var brokenTries = 0
     private val isFilling = java.util.concurrent.atomic.AtomicBoolean()
     @Volatile private var lastRequested = 0
+    @Volatile private var lastFormat = ""
     @Volatile private var producing = -1
     /** Where a jump in progress goes, or -1. */
     @Volatile private var jumpTarget = -1
@@ -262,6 +263,7 @@ class HlsConverter private constructor(
     private fun make(index: Int, format: String, isUnwanted: () -> Boolean = { false }): File {
         if (index !in parts.indices || format !in writers) throw UnsupportedMediaException("No such segment")
         lastRequested = index
+        lastFormat = format
         // A finished segment must not wait for the one being made, which can take long on a slow download.
         val result = finished(index, format) ?: run {
             // After a jump, what is being made is no longer wanted.
@@ -279,20 +281,33 @@ class HlsConverter private constructor(
     private fun finished(index: Int, format: String): File? = File(cacheDir, "$index.$format").takeIf(File::isFile)
 
     private fun produceAhead(index: Int, format: String) {
+        // The TV went elsewhere, or did not take this format.
+        fun isOutdated() = lastRequested != index || lastFormat != format
         // From the wanted piece itself, as the TV may have stopped asking for one that took too long.
         for (next in index..minOf(index + STORED_AHEAD, parts.lastIndex)) {
-            if (closed || lastRequested != index) return
+            if (closed || isOutdated()) return
             if (next in damaged || finished(next, format) != null) continue
+            val began = System.nanoTime()
             // Fewer pieces are enough when they are very large, and more would fill the phone.
             if (next > index + 2 && storedBytes { it > index } > minOf(MAX_AHEAD_BYTES, cacheDir.usableSpace / 3)) return
             val made = runCatching {
                 synchronized(lock) {
-                    if (closed || lastRequested != index) false else produce(next, format).isFile
+                    if (closed || isOutdated()) false else produce(next, format).isFile
                 }
             }.onSuccess { if (it) brokenTries = 0 }.onFailure { error ->
                 if (error is java.io.IOException && error !is SupersededException && error !is UnsupportedMediaException) brokenTries++
             }.getOrDefault(false)
             if (!made && next !in damaged) return
+            // With a minute in hand there is no hurry. Full speed would crowd the Wi-Fi that the TV is on.
+            if (next > index + UNPACED_AHEAD) {
+                val until = began + (parts[next].endUs - parts[next].startUs) * 1_000 / PACE
+                try {
+                    while (!closed && !isOutdated() && System.nanoTime() < until) Thread.sleep(50)
+                } catch (_: InterruptedException) {
+                    // The film was closed.
+                    return
+                }
+            }
         }
     }
 
@@ -530,6 +545,9 @@ class HlsConverter private constructor(
         private const val LOOKAHEAD = 7
         /** About four minutes, to get over the times when a download is slow. */
         private const val STORED_AHEAD = 60
+        private const val UNPACED_AHEAD = 15
+        /** Times the speed at which the film plays. */
+        private const val PACE = 3
         private val BIBLIOGRAPHIC = mapOf(
             "ger" to "deu", "fre" to "fra", "chi" to "zho", "dut" to "nld", "gre" to "ell", "cze" to "ces",
             "per" to "fas", "rum" to "ron", "slo" to "slk", "alb" to "sqi", "arm" to "hye", "baq" to "eus",
